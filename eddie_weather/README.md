@@ -1,0 +1,285 @@
+# eddie_weather
+
+Lagloire's weather module of the Alzette digital twin: **the one place where the twin's rain is
+fetched, checked, computed and stored.** The map and the other modules read it; none of them
+computes rain on its own.
+
+It answers two questions for every part of the Alzette:
+
+* **Where did it rain, and how much?** Rain per watershed: every hour back to 1950, the latest
+  hour measured by the stations, and the forecast for the coming week, with day, month, season
+  and year totals and the volume of water (1 mm on 1 km² = 1,000 m³).
+* **Where will that water reach the river?** The watersheds say which stretch of river each
+  area drains to, and the river model (GR4J, tuned on CAMELS-LUX) gives the flow at each gauge.
+
+## What a value is
+
+Every value says what it is, so the map can say it too.
+
+| Series (`variable`) | What it is |
+|---|---|
+| `rain_best` | **The twin's rain.** Measured where the stations cover the area, otherwise the reanalysis (ERA5), otherwise the forecast (ICON). The default everywhere. |
+| `rain` | Model rain alone: ERA5 (final), ICON (provisional). What the river model uses (see "The river model's rain"). |
+| `rain_measured` | Stations alone (ASTA), interpolated with IDW over each area. |
+| `station_coverage` | Share of each area within 15 km of a working station, per hour. |
+| `temperature` | ERA5-Land (final), ICON (provisional): for the evaporation. |
+| `soil_moisture` | Water in the top metre of soil, **mm**, ERA5-Land (layers 0–7, 7–28, 28–100 cm). No forecast: the newest value is about 5 days old and is shown with its date. A day is the mean of its hours (a state, not a sum). |
+| `flow` | River flow at a gauge (GR4J), m³/s. |
+
+**Quality**, ranked: `measured` > `final` > `provisional`. A stored value is replaced only by one
+of the same or a better rank. A total (day to year) takes the lowest quality of its hours, and is
+`provisional` while it is not complete. `provisional` therefore means "may still change".
+
+## The rules that keep it coherent
+
+| Rule | How |
+|---|---|
+| One rain | The rain of an area and an hour is chosen in one place (`rain_best`), with its origin. |
+| One clock | Stored in UTC, each value labelled by the **start** of its period. Days, months, seasons and years are cut at Luxembourg midnight. Each source's clock is converted on arrival (below). The river model's days run on UTC+1, like CAMELS-LUX. |
+| One set of areas | The sub-catchments cut at the six CAMELS-LUX gauges (`alzette-sub-<id>`) and the whole catchment above each gauge (`alzette-gauge-<id>`). The same file is given to the AOI module as its watersheds. |
+| One store | The tables below. The station values are stored once, as received, with their original label. |
+| One evaporation | Oudin (2005), from the temperature and the latitude, as in CAMELS-LUX. |
+
+## Sources, and what is known about their time
+
+| Source | Gives | Time as received | Status |
+|---|---|---|---|
+| ASTA stations, hourly service (geoportail.lu, CC0) | measured rain, last 366 days | local winter time (UTC+1) all year; `datetime` shows that clock wrongly marked Z | UTC+1: documented and coded. Whether a value is the hour **before** (`end`) or **after** (`start`) its label is **not documented**: `check_timing` measures it (default `end`). |
+| ASTA stations, live service | measured rain, latest hours | same | same |
+| ERA5 via Open-Meteo | model rain, 1940 to ~5 days ago, ~28 km | UTC, sum of the hour ending at the time | verified (Open-Meteo docs); stored at the hour's start. Open-Meteo's ERA5-Land has no rain (checked on the twin). |
+| ERA5-Land via Open-Meteo | temperature and soil moisture, 1950 to ~5 days ago, ~11 km | UTC, instant | verified; soil moisture has values back to 1950 (checked on the twin, 28 November 2026) |
+| DWD ICON-D2 / ICON via Open-Meteo | forecast, 15 minutes for 2 days, hourly to 7 days | UTC, sums end-labelled | verified |
+| CAMELS-LUX v2.1 (LIST) | catchment outlines, measured river flow 2004–2021 | UTC+1 days | documented |
+
+## Measured rain per area (IDW)
+
+The stations are interpolated with inverse-distance weighting, with the settings Lagloire
+validated by leave-one-out cross-validation for the station map (`eddie_precip_interpolation`):
+power 1, the 5 nearest stations that have a value, within 15 km, at least 3 (otherwise no
+value), a station on the point gives its own value, no silent widening of the radius.
+
+All areas share one fixed grid of 1 km cells (fixed origin, so a cell keeps its place and id).
+The area's rain is the mean of the IDW values of its cells, so it is exactly the average of the
+rain map drawn on those cells (below): the map and the numbers cannot disagree. Its coverage is
+the share of its cells that have a value; below 90 % the area has no measured value
+for that hour, and the twin's rain falls back to the model. Stations more than 15 km outside the
+basin's bounding box are not used.
+
+Why IDW: the literature finds no method best everywhere; for catchment rain IDW is comparable
+to kriging, and better suited than Thiessen polygons to catchments under 500 km² (ours are
+53–380 km²). With stations 10–15 km apart, its real detail is the station spacing.
+
+The method is recorded with the values. If it changes, the twin recomputes all the measured rain
+from the stored station values (nothing is downloaded again) and the twin's rain of those hours.
+
+## The map of measured rain, and the two map layers
+
+The stations' rain is also drawn as a map, on the same 1 km cells (`weather_grid_*` tables):
+updated with the stations for the last 7 days, and drawn on request for any day of the stations'
+year (`POST /weather/map/day`, about a second; such a day is kept 60 days). A cell under 3
+stations in reach has no value and is not drawn.
+
+GeoServer publishes two time layers, in their own workspace `weather`, set up by the worker at
+each start (`tasks.publish_layers`): time dimension (UTC, hourly interval, nearest match) and
+colours (the WMO intensity classes in mm per hour: very light 0.1, light 0.5, moderate 2.5,
+heavy 10, extreme 50; WMO-No. 8) come from the code, not from settings made by hand.
+
+| Layer | What | Period |
+|---|---|---|
+| `weather:weather_rain_map` | measured rain per 1 km cell (stations, IDW), with `stations_used` | last 7 days, and the days asked for |
+| `weather:weather_rain_areas` | the twin's rain per sub-catchment (`rain_best`), with its `quality` and `source` | 2002 to 7 days ahead |
+
+`GET /weather/terria/rain/<date>.json` is a Terria init file for one Luxembourg day with both
+layers on the timeline (the map only if stations measured that day). To look at a day, open the
+twin with `#http://localhost:5000/weather/terria/rain/2026-11-20.json` after its address.
+
+**Falling rain (3D).** `GET /weather/map/cells.json` gives the same map as numbers: every 1 km
+cell once (lon / lat of its centre), then per hour only the wet cells (at least 0.1 mm) and their
+mm. With `?start=&end=` (UTC, at most 72 hours) the hours are drawn if missing, like a day asked
+for; with `?latest=3` the newest hours the stations measured. The twin's `weather-rain3d.js`
+(terriajs) uses it to let rain fall from a cloud layer over each cell of the 3D map: 26 drops per
+cell per mm/h (at most 60,000 in all), so the density of the drops is the intensity, and a dry
+cell gets none. It follows the rain layer and the timeline (an hour is shown exactly at its
+middle, as on the 2D map, and blends into the next). Heights are not to scale (cloud base drawn
+2.5 km above the ground). A switch "Falling rain in 3D" sits under the Rain panel's note.
+
+**Older hours (model rain).** An hour the stations do not cover (older than their 366 days, or a
+gap) comes from the twin's rain per sub-catchment instead (`rain_best`: ERA5, or the forecast for
+the coming days): every cell of a sub-catchment gets its value, marked `source: "model"`, and the
+twin's note says "model rain (ERA5), one value per sub-catchment: not measured". So the rain falls
+for any hour back to the first year the backfill has stored (1950 when it is done), coarse but
+true to that day. `prepare_rain_period(days)` tells eddie_water_level's replay of a day or a
+period (up to 31 days) which days have the 1 km map and which only the model rain; the replay then
+shows `weather:weather_rain_areas` for the latter, named "model".
+
+**Where the rain is shown.** By default the rain (2D layers and falling drops) is shown for the
+current AOI section and everything upstream of it: the sub-catchments the section's watersheds
+cover (Robin's AOI "precipitation" area) plus all sub-catchments above them, i.e. the rain that
+can reach the river at the section. "Whole basin" shows all of it, to compare. The choice is made
+in the Rain panel, kept in `weather_settings` for every viewer, and read by
+`GET /weather/rain-area.json` (POST `{"mode": "upstream" | "basin"}` sets it). The 2D layers get a
+CQL filter on `place_id`; without an AOI section the whole basin is shown, and the answer says why.
+
+Being in their own workspace, these layers are not in the twin's automatic catalogue; the map
+panel chooses when to show them. They are meant to replace the station map of
+`eddie_precip_interpolation` (5 stations, ASTA's clock read as UTC, the AOI only) once the team
+has compared them and agrees.
+
+## The river model's rain
+
+The river model is fed `rain` (ERA5), the rain it is tuned on, not `rain_best`. Feeding it
+measured rain would need it tuned on measured rain (CAMELS-LUX `RR_stn`); that is open until the
+origin of `RR_stn` is checked against the ASTA stations.
+
+## The area of interest (Robin's AOI module)
+
+* `GET /weather/aoi` reads the current reach from the AOI module's tables (read only) and gives
+  the sub-catchments it runs through (`local`: rain reaching the river along the reach) and all
+  those upstream (`upstream`: all the rain flowing past it), with their rain on request.
+* `python -m eddie_weather.export_watersheds <file>` writes the sub-catchments as the AOI's
+  watershed layer (EPSG:2169, its rule). With `AOI_WATERSHEDS_PATH` pointing at it, the AOI's
+  "watersheds" area is real instead of a 5 km band. That setting belongs to the AOI module.
+  On the twin (28 November 2026): the file is `eddie_weather/aoi_watersheds.gpkg` in this
+  folder, already shared with the backend and the worker, and `docker-compose.override.yml`
+  sets `AOI_WATERSHEDS_PATH=/venv/lib/python3.11/site-packages/eddie_weather/aoi_watersheds.gpkg`
+  for both. Reach km 35-50 then gets Hesperange, Pfaffenthal and Hunsdorf (184 km2, not
+  degraded). The AOI's envelope grows with it, which is harmless: only the start-up base data
+  uses it, and it downloads nothing. Write the file again if the sub-catchments change.
+* `tasks.derive_precipitation` is the AOI's precipitation follower (`eddie_aoi.resolver.FOLLOWERS`):
+  for the current reach, the newest station hour over its watersheds, from the 1 km map's cells
+  inside them (cells, mean, max), with the AOI scope (reach, variant, degraded). It replaces
+  `eddie_precip_interpolation.tasks.derive_precipitation` there; the old module's own layers
+  keep running until the team retires them.
+
+A sub-catchment is whole: for a short reach it is larger than the land near the reach.
+
+## Files
+
+| File | What it does |
+|---|---|
+| `stations.py` | ASTA services: requests, clock conversion, parsing, timing measure |
+| `sources.py` | Open-Meteo archive (ERA5, ERA5-Land) and forecast (ICON), call budget, retries |
+| `catchment.py` | Sub-catchments, grid weights, area averages, the fixed 1 km grid, station rain per area and per cell (IDW), levels of detail, volumes |
+| `geoserver.py` | The two map layers in GeoServer: time dimension and colours, from the code |
+| `hydro.py` | GR4J, Oudin evaporation, KGE and NSE, DDS calibration |
+| `alzette.py` | The six gauges, their order, the model periods |
+| `camels.py`, `check_camels.py` | Reading CAMELS-LUX; quick model check on CAMELS-LUX alone |
+| `db.py` | The tables, every read and write, the quality ranks |
+| `pipeline.py` | Setup, archive, forecast, stations, measured and best rain, totals, quality report, AOI link, calibration, flow, answers for the map |
+| `tasks.py` | Celery tasks, schedule, start-up catch-up, the lock (the only file importing `eddie`) |
+| `blueprint.py` | The data API, the day's map, the Terria init file |
+| `check_timing.py`, `export_watersheds.py` | Commands to run in the worker |
+
+## Tables (PostGIS, created on first use)
+
+* `weather_places`: the areas (outline as GeoJSON and as a `geometry` column for GeoServer), grid weights.
+* `weather_values`: place, variable, level (`15min` … `year`), time (UTC, start), value, unit, quality, source, complete.
+* `weather_station_sites`, `weather_station_values`: the stations and their hourly rain (UTC, start of hour, plus the source's own label).
+* `weather_models`: the tuned GR4J of each gauge, its scores and saved state.
+* `weather_grid_cells`, `weather_grid_values`: the 1 km cells (with a `geometry` column) and the map's hourly rain per cell.
+* `weather_jobs`: the backfill log, so a restart resumes where it stopped; also the days asked for on the map.
+* Views `weather_rain_map` and `weather_rain_areas`: what GeoServer publishes (see "The map of measured rain").
+
+## Schedule (UTC)
+
+| When | Task | What |
+|---|---|---|
+| every hour at :10 | `update_stations` (live) | latest measured hours, then the measured and the twin's rain |
+| every hour at :20 | `update_forecast` | ICON from a week ago to a week ahead (provisional) |
+| every hour at :35 | `update_flow` | GR4J of the tuned gauges |
+| every hour at :45 | `backfill` | one more year of reanalysis, then one year of soil moisture for the years fetched before it was added (newest first), while the day's budget allows |
+| every day at 06:50 | `update_stations` (recent) | last 3 days, for corrections and gaps |
+| every day at 07:10 | `catch_up` | reanalysis from the last final hour to the newest day |
+| when a worker starts | `catch_up` → `update_stations` (auto) → `update_forecast` → `update_flow` | fills the gap left by a stop; the first time, the stations' year |
+
+The tasks that write rain share one database lock, so they never write the same values at once;
+a run that finds the lock taken skips. Each runs in a real transaction (EDDIE's engine is in
+autocommit; the module switches its own connection back), and the archive saves month by month.
+
+**Call budget.** Open-Meteo's free API allows 10,000 calls a day (non-commercial). A year of
+reanalysis costs about 1,000 calls (soil moisture rides on the temperature requests: up to 10
+variables count as one call); the module keeps under 8,000 a day, so 1950 to today takes
+about 10 days of background work, 2002 onwards first. Filling soil moisture for the years
+fetched before it was added costs about 800 calls a year (ERA5-Land only). The station services have no stated limit.
+
+## API
+
+| Request | Answer |
+|---|---|
+| `GET /weather/places[?kind=sub_catchment]` | GeoJSON of the areas |
+| `GET /weather/series?places=a,b&variable=rain_best&start=…&end=…[&level=auto]` | per place: times (UTC and local), values, quality, complete; for rain, the volume in m³ |
+| `GET /weather/at?time=…&level=hour` | one value per place for the period holding `time` |
+| `GET /weather/aoi[?start=…&end=…]` | the current reach, its local and upstream watersheds, their rain |
+| `GET /weather/stations` | the stations, their latest hour and last 24 h |
+| `GET /weather/quality[?start=…&end=…]` | model against measured rain per area: hours, days, totals, bias, hourly and daily correlation, wet/dry agreement (default: last 90 days) |
+| `GET /weather/status` | what is stored, the backfill log, the stations, the model scores |
+| `POST /weather/map/day` with `{"date": "YYYY-MM-DD"}` | draws that Luxembourg day's map of measured rain if missing: `ready`, `cached`, or `no_data` (404) |
+| `GET /weather/rain-area.json` (POST `{"mode": "upstream" \| "basin"}`) | where the rain is shown: the AOI section and upstream (default), or the whole basin; its sub-catchments and the CQL filter |
+| `GET /weather/map/cells.json?start=…&end=…` or `?latest=3` | the rain of each 1 km cell per hour (stations' map, or the model rain per sub-catchment for older hours), for the falling rain; `no_data` (404) when neither is stored |
+| `GET /weather/terria/rain/<date>.json` | Terria init file: that day's rain (sub-catchments, and the map when stations measured) |
+| `POST /weather/run/<setup\|backfill\|catch_up\|forecast\|stations\|flow\|calibrate\|publish>` | starts a step now |
+
+Dates without a zone (`2025-12-01`) are Luxembourg time. `level=auto` picks the finest level
+that keeps the answer small (15 minutes up to 3 days, hours up to a month, days up to 2 years,
+months up to 15 years, then years).
+
+## Setting it up (on the PC)
+
+1. Mount the module (backend, celery_worker, celery_beat) and CAMELS-LUX (celery_worker) in
+   `docker-compose.override.yml`, as on branch `lagloire/eddie-weather`; restart them.
+2. `POST /weather/run/setup` with `{"path": "/app/data/camels_lux/catchments_CAMELS-LUX.shp", "id_field": "gauge_id"}`.
+3. Measure the stations' clock: `docker compose exec celery_worker /venv/bin/python -m eddie_weather.check_timing`.
+   If it reports `start`, set `WEATHER_ASTA_LABEL=start` for the worker, restart it, and run
+   `POST /weather/run/stations` with `{"mode": "backfill"}` so the stored hours are rewritten.
+4. The schedule does the rest. Follow it on `GET /weather/status` and `GET /weather/quality`.
+5. Once 2002–2021 is in, tune each gauge (`POST /weather/run/calibrate`, see `check_camels.py` first).
+6. With Robin: export the watersheds and set `AOI_WATERSHEDS_PATH` (see above).
+
+## Tests
+
+```bash
+pip install -e eddie_weather[dev]
+pytest eddie_weather/tests                       # SQLite, stand-ins for Open-Meteo and ASTA
+TEST_WEATHER_POSTGIS_URL=postgresql+psycopg2://user@host:port/db pytest eddie_weather/tests
+```
+
+The second line adds the parts that need PostGIS: real transactions on an autocommit engine,
+the lock, the geometry column, the AOI tables. Use an empty database: the tests drop and
+create their tables.
+
+## Limits to state with the results
+
+* ERA5 rain is modelled on cells of about 28 km: the rain of an area, not of a street. ICON-D2
+  (2 km) is sampled at the same grid points.
+* The stations are point measurements about 10–15 km apart; between them, IDW gives a smooth
+  estimate, not a measurement. Measured history goes back a year only (the service keeps 366 days).
+  The south of the Livange sub-catchment reaches France, where ASTA has no stations: there,
+  more hours fall back on ERA5.
+* The stations' hour convention is measured, not documented: `check_timing` found the value
+  belongs to the hour before its label for 29 of 30 stations (27 November 2026).
+* Before 1979 ERA5 had no satellite data to work from: values of 1950–1978 (rain, temperature,
+  soil moisture) are less certain than recent ones.
+* Soil moisture is modelled (ERA5-Land), not measured, and the river model does not use it:
+  GR4J keeps its own soil store. It is shown as an indicator of how wet the ground is.
+* GR4J is a lumped model: one flow per gauge, no flooded areas.
+* Provisional values change until better ones arrive.
+
+## Planned extensions (decided 27 November 2026)
+
+In this order, each one tested on the twin before the next:
+
+1. **Map panel**: the twin's precipitation per sub-catchment, labelled measured / model / forecast,
+   shown as "Precipitation (rain and snow, mm of water)": the stored `rain` series is total
+   precipitation, as in ERA5 and at the stations.
+2. **Snow and evaporation, with the river model's calibration**: GR4J with the CemaNeige snow
+   routine (from the precipitation and temperature already stored, no new download); the
+   evaporation (Oudin) and the model's soil store stored as series, so the map can show where
+   the precipitation went.
+3. **"Wetter than usual"**: soil moisture compared with its 1991–2020 normal (the WMO reference
+   period), once those years are stored.
+
+Not planned: wind and pressure. They do not change where the water goes, and an average over a
+sub-catchment means little for them; if a module needs them, they belong at the station points.
+
+Data: ASTA (CC0), Open-Meteo (CC BY 4.0), ERA5 and ERA5-Land (Copernicus Climate Change
+Service), DWD ICON, CAMELS-LUX v2.1 (LIST, CC BY 4.0, doi:10.5281/zenodo.18776538).
