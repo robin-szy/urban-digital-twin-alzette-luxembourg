@@ -26,7 +26,8 @@ for FILE_TO_SUB in \
   "wwwroot/config.json" \
   "wwwroot/init/catalog.json" \
   "wwwroot/date-selector.js" \
-  "wwwroot/water-level-control.js"
+  "wwwroot/water-level-control.js" \
+  "wwwroot/weather-rain3d.js"
 do
   SUBBED=$(envsubst "$ENV_VARS_TO_FILL" < "$FILE_TO_SUB")
   # Overwrite original file.
@@ -44,11 +45,11 @@ fi
 if ! grep -q "water-level-control.js" wwwroot/index.html
 then
   sed -i \
-    's#</body>#<script src="/water-level-control.js?v=37"></script></body>#' \
+    's#</body>#<script src="/water-level-control.js?v=42"></script></body>#' \
     wwwroot/index.html
 fi
 # Refresh the query version when this page already contains an older injection.
-sed -i 's#src="/water-level-control.js?v=[^"]*"#src="/water-level-control.js?v=37"#g' wwwroot/index.html
+sed -i 's#src="/water-level-control.js?v=[^"]*"#src="/water-level-control.js?v=42"#g' wwwroot/index.html
 # Inject the mode selection (entry screen, Casual / In-depth switch) and the Casual mode panel.
 for SCRIPT in twin-mode.js casual-ui.js
 do
@@ -66,5 +67,11 @@ if [[ -f "wwwroot/flood-cost-popup.js" ]]; then
   fi
   sed -i 's#src="/flood-cost-popup.js?v=[^"]*"#src="/flood-cost-popup.js?v=4"#g' wwwroot/index.html
 fi
+# Falling rain over the 3D map (eddie_weather): its own script, after the water-level control.
+if ! grep -q 'src="/weather-rain3d.js' wwwroot/index.html
+then
+  sed -i 's#</body>#<script src="/weather-rain3d.js?v=8"></script></body>#' wwwroot/index.html
+fi
+sed -i 's#src="/weather-rain3d.js?v=[^"]*"#src="/weather-rain3d.js?v=8"#g' wwwroot/index.html
 # Run original terria startup command
 node ./node_modules/terriajs-server/lib/app.js --config-file serverconfig.json
