@@ -6,6 +6,7 @@ services:
       - ../../eddie_alzette_ingest/eddie_alzette_ingest:/venv/lib/python3.11/site-packages/eddie_alzette_ingest:ro
       - ../../eddie_precip_interpolation/eddie_precip_interpolation:/venv/lib/python3.11/site-packages/eddie_precip_interpolation:ro
       - ../../eddie_water_level/eddie_water_level:/venv/lib/python3.11/site-packages/eddie_water_level:ro
+      - ../../eddie_weather/eddie_weather:/venv/lib/python3.11/site-packages/eddie_weather:ro
       - ../../data_sources:/app/data_sources:ro
       - ./src/static/geo:/app/src/static/geo:ro
       - ../../data/raw/River_kilometers:/app/data/river_kilometers:ro
@@ -28,6 +29,10 @@ services:
       - FLOOD_COSTS_DETAILS_PATH=${FLOOD_COSTS_DETAILS_PATH:-}
       - DATA_SOURCES_DIR=/app/data_sources
       - RIVER_KILOMETRAGE_GPKG=/app/data/river_kilometers/kilometrage-des-cours-deau.gpkg
+      # The AOI's "watersheds" area: the sub-catchments written by
+      # `python -m eddie_weather.export_watersheds` (eddie_weather README); without the file the
+      # AOI keeps its 5 km stand-in.
+      - AOI_WATERSHEDS_PATH=/venv/lib/python3.11/site-packages/eddie_weather/aoi_watersheds.gpkg
       # Must equal the --height-offset given to scripts/prepare_dem.py
       - TERRAIN_HEIGHT_OFFSET=${TERRAIN_HEIGHT_OFFSET:-0}
       # Metres the water drawn from gauge levels is raised (water_surface.py)
@@ -97,6 +102,9 @@ services:
       - ../../eddie_alzette_ingest/eddie_alzette_ingest:/venv/lib/python3.11/site-packages/eddie_alzette_ingest:ro
       - ../../eddie_precip_interpolation/eddie_precip_interpolation:/venv/lib/python3.11/site-packages/eddie_precip_interpolation:ro
       - ../../eddie_water_level/eddie_water_level:/venv/lib/python3.11/site-packages/eddie_water_level:ro
+      - ../../eddie_weather/eddie_weather:/venv/lib/python3.11/site-packages/eddie_weather:ro
+      # CAMELS-LUX sub-catchments and gauges, read once by POST /weather/run/setup (eddie_weather README)
+      - ../../data/raw/CAMELS-LUX:/app/data/camels_lux:ro
       - ../../data_sources:/app/data_sources:ro
       - ./src/static/geo:/app/src/static/geo:ro
       - ../../eddie_base_data/eddie_base_data:/venv/lib/python3.11/site-packages/eddie_base_data:ro
@@ -113,6 +121,7 @@ services:
     environment:
       - DATA_SOURCES_DIR=/app/data_sources
       - RIVER_KILOMETRAGE_GPKG=/app/data/river_kilometers/kilometrage-des-cours-deau.gpkg
+      - AOI_WATERSHEDS_PATH=/venv/lib/python3.11/site-packages/eddie_weather/aoi_watersheds.gpkg
       # eddie_flood_costs (README "Dependencies and configuration")
       - FLOOD_COSTS_PROJECT_ROOT=/app/data/flood_costs
       - FLOOD_COSTS_RUNS_DIR=/app/data/flood_costs/runs
@@ -129,6 +138,7 @@ services:
       - ../../eddie_alzette_ingest/eddie_alzette_ingest:/venv/lib/python3.11/site-packages/eddie_alzette_ingest:ro
       - ../../eddie_precip_interpolation/eddie_precip_interpolation:/venv/lib/python3.11/site-packages/eddie_precip_interpolation:ro
       - ../../eddie_water_level/eddie_water_level:/venv/lib/python3.11/site-packages/eddie_water_level:ro
+      - ../../eddie_weather/eddie_weather:/venv/lib/python3.11/site-packages/eddie_weather:ro
       - ../../data_sources:/app/data_sources:ro
     environment:
       - DATA_SOURCES_DIR=/app/data_sources

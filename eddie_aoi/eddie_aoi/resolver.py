@@ -91,7 +91,12 @@ FOLLOWERS: dict[str, str] = {
     # 2026-11-26 (tasks 9-10): the latest rain grid over the reach's watersheds area. Its
     # reuse checks match on reach, variant and degraded state (eddie_precip_interpolation/
     # aoi_scope.py), so it may follow. History is computed per reach only on request.
-    "precipitation": "eddie_precip_interpolation.tasks.derive_precipitation",
+    # 2026-11-28 (Lagloire): the latest rain over the reach's watersheds now comes from
+    # eddie_weather - the 30 ASTA stations, within the hour, on the same 1 km cells as its map
+    # and sub-catchment values. The old module still runs (its live and history layers); to go
+    # back, restore the line below.
+    # "precipitation": "eddie_precip_interpolation.tasks.derive_precipitation",
+    "precipitation": "eddie_weather.tasks.derive_precipitation",
 }
 
 #: follower dataset -> tasks that must run AFTER its follower task has finished, in order,

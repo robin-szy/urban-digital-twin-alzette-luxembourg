@@ -306,6 +306,7 @@ FOLLOWER_LABELS = {
     "eddie_flood_costs.tasks.load_cached_for_current_reach": "Flood depths and costs: earlier result",
     "eddie_flood_costs.tasks.recompute_for_current_reach": "Flood depths and flood costs: fresh run",
     "eddie_precip_interpolation.tasks.derive_precipitation": "Rain (latest)",
+    "eddie_weather.tasks.derive_precipitation": "Rain (latest, eddie_weather)",
 }
 
 
@@ -330,6 +331,14 @@ def _follower_summary(result, task: str) -> str | None:
         if count(value.get("costs")) is not None:
             parts.append(f"costs for {count(value['costs']):,} buildings")
         return ", ".join(parts) or None
+    if task == "eddie_weather.tasks.derive_precipitation":  # 2026-11-28, Lagloire
+        if value.get("status") != "success":
+            return value.get("message") or value.get("reason")
+        when = str(value.get("timestamp", ""))[:16].replace("T", " ")
+        mean = value.get("mean_mm")
+        rain = "dry" if not mean else f"mean {mean} mm, max {value.get('max_mm')} mm"
+        return (f"{value.get('cells_with_value', 0):,} of {value.get('cells', 0):,} cells of 1 km, {rain}, "
+                f"hour from {when} UTC (30 ASTA stations)")
     if task.endswith("derive_precipitation") and value.get("rows_written") is not None:
         when = str(value.get("timestamp", ""))[:16].replace("T", " ")
         return f"{value['rows_written']:,} cells of 500 m, rain at {when} UTC"

@@ -1480,7 +1480,18 @@
     ui.pf.value = stageAt(replayStages.pfaffenthal_cm, replayStages.ms, ms);
     ui.he.value = stageAt(replayStages.hesperange_cm, replayStages.ms, ms);
     ui.li.value = stageAt(replayStages.livange_cm, replayStages.ms, ms);
-    ui.replayInfo.textContent = "Replaying " + new Date(ms).toISOString().replace("T", " ").slice(0, 16);
+    // A message for the user (e.g. a period too long) stays readable a few seconds before the
+    // replay's time takes its place again (2026-11-30: it was overwritten within half a second).
+    if (Date.now() >= replayNoteUntil) {
+      ui.replayInfo.textContent = "Replaying " + new Date(ms).toISOString().replace("T", " ").slice(0, 16);
+    }
+  }
+
+  var replayNoteUntil = 0;
+
+  function replayNote(text) {
+    ui.replayInfo.textContent = text;
+    replayNoteUntil = Date.now() + 8000;
   }
 
   // Latest gauge readings from the database; the default water level.
@@ -1562,6 +1573,98 @@
 
   // Replay one day of stored gauge readings. Resolves to { ok, message } once the replay is loaded
   // (or refused: a day without stored readings would send Terria to a water surface that cannot load).
+  // 2026-11-30 (Lagloire): a replay is a day ("2024-10-10") or a period of whole days
+  // ("2024-10-10_2024-10-16", at most 31 days); the backend takes both wherever a day goes.
+  var MAX_REPLAY_DAYS = 31;
+
+  function replayLabel(selected) {
+    var parts = String(selected).split("_");
+    return parts.length === 2 ? parts[0] + " to " + parts[1] : parts[0];
+  }
+
+  // Replay a day or a period with its river: the gauge readings the collector did not record are
+  // loaded from heichwaasser.lu first (POST /water-level/load-period, about a minute), then the
+  // replay starts; without any reading the replay shows the rain only.
+  function replayWithRiver(selected) {
+    ui.replayInfo.textContent = "Checking the river readings of " + replayLabel(selected) + "…";
+    return fetch(BACKEND_URL + "/water-level/day/" + selected + ".json")
+      .then(function (response) { return response.json(); })
+      .then(function (data) {
+        if (data.status === "success") {
+          return replayDay(selected);
+        }
+        ui.replayInfo.textContent = "Loading the river readings of " + replayLabel(selected) +
+          " from heichwaasser.lu (about a minute)…";
+        return fetch(BACKEND_URL + "/water-level/load-period", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ date: selected })
+        })
+          .then(function (response) { return response.json(); })
+          .then(function (started) {
+            return started.status === "processing" ? waitForTask(started.task_id) : started;
+          })
+          .then(function () { return replayDay(selected); });
+      })
+      .catch(function () {
+        ui.replayInfo.textContent = "Could not reach the backend.";
+        return { ok: false, message: "Could not reach the backend." };
+      });
+  }
+
+  // The timeline bar under the map keeps the dates of the view before a replay when Terria does not
+  // zoom it to the new one (seen on the twin for a period, 2026-11-30): the clock is right, the bar's
+  // dates are not. Once the replay's rain or water item leads the clock, the clock's range is set to
+  // the replayed days and the bar (Cesium's timeline, found as a listener of the clock) zoomed to it.
+  function alignTimeline(selected, tries) {
+    var t = findTerria();
+    var clock = t && t.timelineClock;
+    if (!clock || replayDate !== selected) {
+      return;
+    }
+    var parts = String(selected).split("_");
+    var startMs = Date.parse(parts[0] + "T00:00:00Z");
+    var stopMs = Date.parse(parts[parts.length - 1] + "T23:59:59Z");
+    var JulianDate = clock.currentTime.constructor;
+    var nowMs = JulianDate.toDate(clock.currentTime).getTime();
+    if (nowMs < startMs - 60000 || nowMs > stopMs + 60000) {
+      // The replay's items are not loaded yet: try again (for about 30 s).
+      if ((tries || 0) < 60) {
+        setTimeout(function () { alignTimeline(selected, (tries || 0) + 1); }, 500);
+      }
+      return;
+    }
+    var start = JulianDate.fromDate(new Date(startMs));
+    var stop = JulianDate.fromDate(new Date(stopMs));
+    if (!JulianDate.equals(clock.startTime, start) || !JulianDate.equals(clock.stopTime, stop)) {
+      clock.startTime = start;
+      clock.stopTime = stop;
+    }
+    var scopes = (clock.onTick && clock.onTick._scopes) || [];
+    scopes.forEach(function (scope) {
+      if (scope && typeof scope.zoomTo === "function" && scope._topDiv) {
+        try {
+          scope.zoomTo(start, stop);
+        } catch (e) {
+          // A bar that refuses the range keeps its own.
+        }
+      }
+    });
+  }
+
+  function replayPeriod(first, last) {
+    var days = Math.round((Date.parse(last + "T00:00:00Z") - Date.parse(first + "T00:00:00Z")) / 86400000) + 1;
+    if (!first || !last || !(days >= 1)) {
+      replayNote("Choose a first and a last day, the last on or after the first.");
+      return Promise.resolve({ ok: false });
+    }
+    if (days > MAX_REPLAY_DAYS) {
+      replayNote("A period has at most " + MAX_REPLAY_DAYS + " days: the replay shown is unchanged.");
+      return Promise.resolve({ ok: false });
+    }
+    return replayWithRiver(days === 1 ? first : first + "_" + last);
+  }
+
   function replayDay(selected) {
     return fetch(BACKEND_URL + "/terria-water-init/date/" + selected + ".json")
       .then(function (response) {
@@ -1572,8 +1675,8 @@
             return { ok: false, message: message };
           });
         }
-        ui.replayInfo.textContent = "Replaying " + selected + ".";
-        ui.replayDay.value = selected;
+        ui.replayInfo.textContent = "Replaying " + replayLabel(selected) + ".";
+        ui.replayDay.value = selected.split("_")[0];
         live = false;
         previous = null;
         setScenarioBoxes(null);
@@ -1583,6 +1686,7 @@
         rainVersion = 0;
         setMode("REPLAY");
         loadInit("date/" + selected + withoutSuffix());
+        alignTimeline(selected, 0);
         if (mapLayers.rain) {
           prepareRain(selected);
         }
@@ -1592,8 +1696,12 @@
             if (data.status === "success") {
               data.ms = data.times.map(function (time) { return Date.parse(time); });
               replayStages = data;
+              return { ok: true, message: "Replaying " + replayLabel(selected) + "." };
             }
-            return { ok: true, message: "Replaying " + selected + "." };
+            // 2026-11-30 (Lagloire): without gauge readings the replay shows the rain only.
+            var message = "Replaying " + replayLabel(selected) + ": rain only, no river readings for these days.";
+            ui.replayInfo.textContent = message;
+            return { ok: true, message: message };
           });
       })
       .catch(function () {
@@ -1602,8 +1710,9 @@
       });
   }
 
-  // The rainfall of a replayed day is interpolated on request (POST /load-precipitation-period);
-  // once computed, the replay is loaded again with the new rainfall, from the time shown.
+  // The rainfall of a replayed day (2026-11-28, Lagloire): eddie_weather's 1 km map of the 30 ASTA
+  // stations, drawn on request (POST /weather/map/day, about a second; the init file draws it too).
+  // Before, the old module interpolated it (POST /load-precipitation-period).
   var rainInfo = "";
 
   function setRainInfo(text) {
@@ -1627,55 +1736,41 @@
       });
   }
 
-  // afterSwitch (2026-11-26): called after an area switch; a day already computed for the new area
-  // is then loaded again under a new layer id (its tiles and time steps belong to the new area).
+  // afterSwitch (2026-11-26): called after an area switch; the day is then loaded again under a new
+  // layer id (its tiles belong to the previous view). The map covers the whole basin, so a switch
+  // does not change it, but Terria keeps a loaded item's tiles per id.
   function prepareRain(day, fetched, afterSwitch) {
-    fetch(BACKEND_URL + "/load-precipitation-period", {
+    if (String(day).indexOf("_") >= 0) {
+      // A period: its init file prepares the rain of each day (eddie_weather.prepare_rain_period).
+      setRainInfo("Rainfall of " + replayLabel(day) + ": the 30 ASTA stations' 1 km map on the days they " +
+        "measured (last 366 days); older days show the model rain per sub-catchment (ERA5, not measured).");
+      if (afterSwitch && replayDate === day) {
+        rainVersion += 1;
+        if (mapLayers.rain) {
+          reloadView();
+        }
+      }
+      return;
+    }
+    fetch(BACKEND_URL + "/weather/map/day", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ date: day })
     })
       .then(function (response) { return response.json(); })
       .then(function (data) {
-        if (data.status === "cached") {
-          setRainInfo("Rainfall of " + day + " shown (" + data.timestamps + " time steps).");
+        if (data.status === "cached" || data.status === "ready") {
+          setRainInfo("Rainfall of " + day + " shown (" + data.timestamps + " hours, 30 ASTA stations).");
           if (afterSwitch && replayDate === day) {
             rainVersion += 1;
             if (mapLayers.rain) {
               reloadView();
             }
           }
-        } else if (data.status === "no_data" && !fetched) {
-          // Not fetched yet: get the day's observations from ASTA, then interpolate them.
-          setRainInfo("Fetching the rain observations of " + day + "...");
-          return fetchRainObservations(day + "T00:00:00Z", day + "T23:59:59Z").then(function (task) {
-            if (replayDate !== day) {
-              return;
-            }
-            if (task.status !== "finished") {
-              setRainInfo("The rain observations of " + day + " could not be fetched.");
-              return;
-            }
-            prepareRain(day, true);
-          });
         } else if (data.status === "no_data") {
-          setRainInfo("No rain observations exist for " + day + ".");
-        } else if (data.status === "processing") {
-          setRainInfo("Computing the rainfall of " + day + "...");
-          return waitForTask(data.task_id).then(function (task) {
-            if (replayDate !== day) {
-              return;
-            }
-            if (task.status !== "finished") {
-              setRainInfo("The rainfall of " + day + " could not be computed.");
-              return;
-            }
-            setRainInfo("Rainfall of " + day + " shown.");
-            rainVersion += 1;
-            if (mapLayers.rain) {
-              reloadView();
-            }
-          });
+          // 2026-11-30: older days show the twin's model rain per sub-catchment instead.
+          setRainInfo("No station measurement on " + day + " (the stations keep their last 366 days): " +
+            "the rain shown is the model rain per sub-catchment (ERA5, not measured).");
         } else {
           setRainInfo(data.message || "The rainfall could not be loaded.");
         }
@@ -2014,7 +2109,8 @@
     return {
       layers: layerState(),
       mode: ui.mode ? ui.mode.textContent : "LIVE",
-      replayDate: replayDate,
+      replayDate: replayDate ? String(replayDate).split("_")[0] : null,
+      replayLast: replayDate ? String(replayDate).split("_").pop() : null,
       scenario: scenario,
       rainInfo: rainInfo,
       liveInfo: ui.liveInfo ? ui.liveInfo.textContent : "",
@@ -2101,6 +2197,14 @@
     clock: clockState,
     setLayer: setLayer,
     replayDay: replayDay,
+    replayPeriod: replayPeriod,
+    // 2026-11-30 (Lagloire): load the rain layer again (its area changed in weather-rain3d.js).
+    reloadRain: function () {
+      rainVersion += 1;
+      if (mapLayers.rain) {
+        reloadView();
+      }
+    },
     goLive: goLive,
     play: function (on) {
       var t = findTerria();
@@ -2959,7 +3063,7 @@
     ui.rainInfo.id = "water-level-control-rain-info";
     categories.rain.appendChild(ui.rainInfo);
     categories.rain.appendChild(element("div", "wl-note",
-      "Latest interpolated rainfall, or the replayed day's (prepared automatically for a replayed day)."));
+      "Measured rainfall on a 1 km map (30 ASTA stations, eddie_weather): the latest hour, or the replayed day's."));
 
     // Sun settings: dawn / dusk length and the strength of each tint of the Show sun filter.
     var sunSection = section(demos.sun, "Show sun filter");
@@ -3247,17 +3351,19 @@
       document.body.appendChild(feePopup);
     }
 
-    // Rainfall of a period: interpolated now (POST /load-precipitation-period), shown in later replays.
+    // Rainfall of a period (2026-11-28, Lagloire): eddie_weather draws the 1 km map of each day of the
+    // period (POST /weather/map/day, about a second per day), shown in later replays. Days are
+    // Luxembourg days; at most 31.
     var rainPeriod = category(categories.rain, "rain-period", "Prepare a period", openCategories, true);
     rainPeriod.appendChild(element("div", "wl-note",
-      "Fetches the ASTA rain observations of the period, then interpolates them over the reach."));
+      "Draws the rain map of each day of the period from the 30 ASTA stations (the last 366 days)."));
     var rainStart = document.createElement("input");
-    rainStart.type = "datetime-local";
+    rainStart.type = "date";
     rainStart.id = "water-level-control-rain-start";
     var rainEnd = document.createElement("input");
-    rainEnd.type = "datetime-local";
+    rainEnd.type = "date";
     rainEnd.id = "water-level-control-rain-end";
-    [["From (UTC)", rainStart], ["To (UTC)", rainEnd]].forEach(function (entry) {
+    [["From", rainStart], ["To", rainEnd]].forEach(function (entry) {
       var field = element("label", "wl-field");
       field.appendChild(element("span", null, entry[0]));
       field.appendChild(entry[1]);
@@ -3266,41 +3372,42 @@
     var rainNote = element("div", "wl-note");
     rainNote.id = "water-level-control-rain-period-note";
     var rainActions = element("div", "wl-row");
-    rainActions.appendChild(button("Interpolate rainfall", function () {
+    rainActions.appendChild(button("Draw the rain maps", function () {
       if (!rainStart.value || !rainEnd.value || rainEnd.value < rainStart.value) {
         rainNote.textContent = "Choose a start and a later end.";
         return;
       }
-      var startIso = rainStart.value + ":00Z", endIso = rainEnd.value + ":00Z";
-      rainNote.textContent = "Fetching the rain observations (ASTA)...";
-      fetchRainObservations(startIso, endIso)
-        .then(function (task) {
-          if (task.status !== "finished") {
-            throw new Error("The observations could not be fetched: " + (task.message || "unknown error"));
-          }
-          rainNote.textContent = "Interpolating...";
-          return fetch(BACKEND_URL + "/load-precipitation-period", {
+      var days = [];
+      for (var d = new Date(rainStart.value + "T12:00:00Z"); d.toISOString().slice(0, 10) <= rainEnd.value; d.setUTCDate(d.getUTCDate() + 1)) {
+        days.push(d.toISOString().slice(0, 10));
+      }
+      if (days.length > 31) {
+        rainNote.textContent = "At most 31 days at a time.";
+        return;
+      }
+      var counts = { drawn: 0, none: 0, failed: 0 };
+      rainNote.textContent = "Drawing " + days.length + " day(s)...";
+      days.reduce(function (previous, day) {
+        return previous.then(function () {
+          return fetch(BACKEND_URL + "/weather/map/day", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ start: startIso, end: endIso })
-          });
-        })
-        .then(function (response) { return response.json(); })
-        .then(function (data) {
-          if (data.status !== "processing") {
-            rainNote.textContent = data.message || data.status;
-            return;
-          }
-          rainNote.textContent = "Interpolating " + (data.usable_timestamps - data.already_cached) + " time steps...";
-          return waitForTask(data.task_id).then(function (task) {
-            rainNote.textContent = task.status === "finished" ? "Rainfall ready: replay a day of the period to see it." :
-              "Interpolation failed: " + (task.message || "unknown error");
-          });
-        })
-        .catch(function (error) {
-          rainNote.textContent = error && error.message && error.message.indexOf("observations") >= 0 ?
-            error.message : "Could not reach the backend.";
+            body: JSON.stringify({ date: day })
+          })
+            .then(function (response) { return response.json(); })
+            .then(function (data) {
+              if (data.status === "ready" || data.status === "cached") { counts.drawn += 1; }
+              else if (data.status === "no_data") { counts.none += 1; }
+              else { counts.failed += 1; }
+              rainNote.textContent = "Drawing... " + (counts.drawn + counts.none + counts.failed) + " of " + days.length;
+            })
+            .catch(function () { counts.failed += 1; });
         });
+      }, Promise.resolve()).then(function () {
+        rainNote.textContent = counts.drawn + " day(s) ready" +
+          (counts.none ? ", " + counts.none + " without station data" : "") +
+          (counts.failed ? ", " + counts.failed + " failed" : "") + ". Replay a day of the period to see it.";
+      });
     }));
     rainPeriod.appendChild(rainActions);
     rainPeriod.appendChild(rainNote);
@@ -3375,10 +3482,29 @@
     row.appendChild(day);
     row.appendChild(button("Replay day", function () {
       if (day.value) {
-        replayDay(day.value);
+        replayWithRiver(day.value);
       }
     }));
     replay.appendChild(row);
+    // 2026-11-30 (Lagloire): a period of up to 31 days, rain and river together.
+    replay.appendChild(element("h4", null, "Replay a period: from, to (up to 31 days)"));
+    var periodRow = element("div", "wl-row");
+    var periodFirst = document.createElement("input");
+    periodFirst.type = "date";
+    periodFirst.id = "water-level-control-replay-first";
+    var periodLast = document.createElement("input");
+    periodLast.type = "date";
+    periodLast.id = "water-level-control-replay-last";
+    periodFirst.title = periodFirst.ariaLabel = "First day";
+    periodLast.title = periodLast.ariaLabel = "Last day";
+    periodRow.appendChild(periodFirst);
+    periodRow.appendChild(periodLast);
+    replay.appendChild(periodRow);
+    var periodButtonRow = element("div", "wl-row");
+    periodButtonRow.appendChild(button("Replay period", function () {
+      replayPeriod(periodFirst.value, periodLast.value);
+    }));
+    replay.appendChild(periodButtonRow);
     ui.replayInfo = element("div", "wl-note");
     ui.replayInfo.id = "water-level-control-replay";
     replay.appendChild(ui.replayInfo);
