@@ -3,7 +3,7 @@
 
 import hashlib
 from datetime import datetime
-from http.client import BAD_REQUEST, NOT_FOUND
+from http.client import ACCEPTED, BAD_REQUEST, NOT_FOUND
 
 import numpy as np
 import pandas as pd
@@ -117,6 +117,37 @@ class NoWaterData(LookupError):
     """No gauge readings stored for the requested period."""
 
 
+# 2026-11-30 (Lagloire): a replay is one day ("2024-10-10") or a period of whole days
+# ("2024-10-10_2024-10-16", at most 31 days), wherever a replay date is passed (init file, gauge
+# stages): the map panel keeps its one "replay date" and its paths work for both.
+MAX_REPLAY_DAYS = 31
+
+
+def _replay_span(selected: str) -> dict:
+    """The days of a replay date: first, last, days (YYYY-MM-DD) and the UTC times of the readings
+    (start_iso, end_iso: from the first day 00:00Z to the last day 23:59:59Z, as a day replay)."""
+    parts = selected.split("_")
+    if len(parts) not in (1, 2):
+        raise ValueError("Use YYYY-MM-DD, or YYYY-MM-DD_YYYY-MM-DD for a period.")
+    try:
+        first, last = (datetime.strptime(part, "%Y-%m-%d").date() for part in (parts[0], parts[-1]))
+    except ValueError as exc:
+        raise ValueError("Invalid date. Use YYYY-MM-DD, or YYYY-MM-DD_YYYY-MM-DD for a period.") from exc
+    count = (last - first).days + 1
+    if not 1 <= count <= MAX_REPLAY_DAYS:
+        raise ValueError(f"A period goes forward and has at most {MAX_REPLAY_DAYS} days.")
+    days = [(pd.Timestamp(first) + pd.Timedelta(days=i)).date().isoformat() for i in range(count)]
+    return {"first": days[0], "last": days[-1], "days": days, "period": count > 1,
+            "start_iso": f"{days[0]}T00:00:00Z", "end_iso": f"{days[-1]}T23:59:59Z"}
+
+
+def _replay_query(span: dict) -> dict:
+    """The water surface's query for a replay: the day as before, or the period's start and end."""
+    if span["period"]:
+        return {"start": span["start_iso"], "end": span["end_iso"]}
+    return {"date": span["first"]}
+
+
 def water_levels(args) -> dict:
     """
     Water levels requested by the query arguments of /water-surface.czml (see its docstring).
@@ -212,9 +243,12 @@ def _geoserver_url() -> str:
 
 # GeoServer layers behind the rain and water-fee map layers (workspace, layer); each is published
 # only once its data exists (live rainfall, an interpolated history, a water-fee model run).
+# 2026-11-28 (Lagloire): rain comes from eddie_weather's 1 km map (30 ASTA stations, true UTC),
+# workspace "weather". The old module's layers were ("input_layers", "precip_live_test") and
+# ("input_layers", "precipitation_interpolated_history"); they still exist.
 GEOSERVER_LAYERS = {
-    "rain_live": ("input_layers", "precip_live_test"),
-    "rain_history": ("input_layers", "precipitation_interpolated_history"),
+    "rain_live": ("weather", "weather_rain_map"),
+    "rain_history": ("weather", "weather_rain_map"),
     "fees": ("input_layers", "building_population_4326"),
 }
 _published_cache: dict = {}
@@ -464,6 +498,7 @@ def _water_surface_init(
     buildings: bool = False,
     is_paused: bool = False,
     scenario: str | None = None,
+    water: bool = True,
 ):
     """
     Terria init file that shows the water surface and enables terrain depth testing.
@@ -487,49 +522,108 @@ def _water_surface_init(
     # Rainfall, with the layers/rain/ prefix: the latest interpolated rainfall for live and manual
     # levels (provisional live observation test), the day's interpolated history for a day replay
     # (loaded by POST /load-digital-twin-date; on the timeline so it follows Terria's clock).
-    if "rain" in map_layers and czml_query is not None and "pfaffenthal_cm" in czml_query and _published("rain_live"):
-        rainfall_id = "alzette-present-rainfall-test"
+    # 2026-11-28 (Lagloire): both rain items show eddie_weather's 1 km map of the 30 ASTA stations
+    # (IDW, the same cells as its sub-catchment values; times in true UTC). The live item is
+    # described without time, so GeoServer answers with the newest station hour; the day item is
+    # drawn on request (eddie_weather.blueprint.prepare_map, about a second) and described with that
+    # day's hours only (Terria keeps only the first 10,000 times of a layer). To go back to the
+    # old module, restore this file from its backup.
+    weather_extent = {"west": 5.5, "south": 49.2, "east": 6.7, "north": 50.3}
+    # 2026-11-30 (Lagloire): the rain is shown for the current AOI section and everything upstream
+    # of it (the rain that can reach the river there), or for the whole basin - chosen in the Rain
+    # panel and kept by eddie_weather. The layers get a filter on the sub-catchments, and the area
+    # in their id and name, so Terria loads them again when the area changes.
+    rain_area = None
+    if "rain" in map_layers:
+        try:
+            from eddie_weather.blueprint import rain_area as weather_rain_area  # pylint: disable=import-outside-toplevel
 
-        catalog.append({
+            rain_area = weather_rain_area()
+        except Exception:  # pylint: disable=broad-except  # eddie_weather missing: the whole basin
+            current_app.logger.exception("eddie_weather could not tell the rain area")
+
+    def area_item(item: dict) -> dict:
+        if rain_area and rain_area.get("cql"):
+            item["id"] = f"{item['id']}-{rain_area['key']}"
+            item["name"] = f"{item['name']} – {rain_area['label']}"
+            item["parameters"] = {"CQL_FILTER": rain_area["cql"]}
+            item["getFeatureInfoParameters"] = {"CQL_FILTER": rain_area["cql"]}
+        return item
+    if "rain" in map_layers and czml_query is not None and "pfaffenthal_cm" in czml_query and _published("rain_live"):
+        rainfall_id = "alzette-latest-rainfall"
+
+        live_item = area_item({
             "id": rainfall_id,
             "type": "wms",
-            "name": "Present rainfall (test)",
-            "url": f"{_geoserver_url()}/wms",
-            "layers": "input_layers:precip_live_test",
+            "name": "Latest rainfall (30 ASTA stations)",
+            "url": f"{_geoserver_url()}/weather/wms",
+            "layers": "weather_rain_map",
+            "styles": "eddie_weather_rain_map",
+            "getCapabilitiesUrl": url_for("eddie_weather.wms_latest_capabilities", _external=True),
             "show": True,
             "opacity": 0.65,
-            # AOI change (Robin, 2026-11-26): GeoServer's extent for this layer is still the old
-            # km 35-50 band; rain now covers the current reach's 5 km area, and Terria requests
-            # tiles only inside the item's extent. Luxembourg, as for the water-fee layer.
-            "rectangle": {"west": 5.73, "south": 49.44, "east": 6.53, "north": 50.19},
+            "rectangle": weather_extent,
         })
+        catalog.append(live_item)
 
-        workbench.append(rainfall_id)
-    if "rain" in map_layers and czml_query is not None and "date" in czml_query \
-            and _published("rain_history", fresh="rain_version" in g):
-        # Own id per day (and per refresh): Terria keeps the time steps of an item it already loaded.
-        rainfall_id = f"alzette-rainfall-day-{czml_query['date']}-{g.get('rain_version', '0')}"
-        catalog.append({
-            "id": rainfall_id,
-            "type": "wms",
-            "name": f"Rainfall {czml_query['date']} (interpolated)",
-            "url": f"{_geoserver_url()}/input_layers/wms?v={g.get('rain_version', '0')}",
-            "layers": "precipitation_interpolated_history",
-            "fromContinuous": "nearest",
-            "opacity": 0.65,
-            # Fix (Robin, 2026-11-26): pin the item to the replayed day. Without these, Terria
-            # takes every time step GeoServer lists for the layer (all days computed so far) and
-            # starts its clock at the one nearest to NOW, so the play button replayed the latest
-            # day instead of the selected one. This item drives the clock (first in the timeline).
-            "startTime": f"{czml_query['date']}T00:00:00Z",
-            "stopTime": f"{czml_query['date']}T23:59:59Z",
-            "currentTime": f"{czml_query['date']}T00:00:00Z",
-            "initialTimeSource": "start",
-            # AOI change: Luxembourg, not GeoServer's old km 35-50 extent (see the live item above).
-            "rectangle": {"west": 5.73, "south": 49.44, "east": 6.53, "north": 50.19},
-        })
-        workbench.append(rainfall_id)
-        timeline.append(rainfall_id)
+        workbench.append(live_item["id"])
+    # 2026-11-30 (Lagloire): the rain of a replayed day or period (up to 31 days). The 1 km map
+    # where the stations measured (their last 366 days); for days older than that, the twin's rain
+    # per sub-catchment (ERA5, weather_rain_areas), named "model" so nobody takes it for a
+    # measurement. The first rain item is pinned to the replay and drives the clock, as before.
+    replay_span = None
+    if czml_query is not None and "date" in czml_query:
+        replay_span = _replay_span(czml_query["date"])
+    elif czml_query is not None and "start" in czml_query:
+        replay_span = _replay_span(f"{czml_query['start'][:10]}_{czml_query['end'][:10]}")
+    if "rain" in map_layers and replay_span is not None and _published("rain_history", fresh="rain_version" in g):
+        try:
+            from eddie_weather.blueprint import prepare_rain_period  # pylint: disable=import-outside-toplevel
+
+            rain = prepare_rain_period(replay_span["days"])
+        except Exception:  # pylint: disable=broad-except  # eddie_weather missing: no rain layer
+            current_app.logger.exception("eddie_weather could not prepare the rain of %s", replay_span["days"])
+            rain = {"station_days": [], "model_days": []}
+        first, last = replay_span["first"], replay_span["last"]
+        start_iso = f"{first}T00:00:00Z"
+        end_iso = f"{(pd.Timestamp(last) + pd.Timedelta(days=1)).date().isoformat()}T00:00:00Z"
+        label = first if not replay_span["period"] else f"{first} to {last}"
+        key = first if not replay_span["period"] else f"{first}-{last}"
+        version = g.get("rain_version", "0")
+        rain_items = []
+        if rain["station_days"]:
+            # Own id per replay (and per refresh): Terria keeps the time steps of an item it already loaded.
+            rain_items.append({
+                "id": f"alzette-rainfall-day-{key}-{version}-w",
+                "name": f"Rainfall {label} (30 ASTA stations)",
+                "layers": "weather_rain_map",
+                "styles": "eddie_weather_rain_map",
+            })
+        if rain["model_days"]:
+            rain_items.append({
+                "id": f"alzette-rainfall-model-{key}-{version}-w",
+                "name": f"Rainfall {label} (model ERA5, per sub-catchment, not measured)",
+                "layers": "weather_rain_areas",
+                "styles": "eddie_weather_rain_areas",
+            })
+        for index, item in enumerate(rain_items):
+            item.update({
+                "type": "wms",
+                "url": f"{_geoserver_url()}/weather/wms?v={version}",
+                "getCapabilitiesUrl": url_for("eddie_weather.wms_period_capabilities", start=start_iso, end=end_iso,
+                                              _external=True),
+                "fromContinuous": "nearest",
+                "opacity": 0.65,
+                "rectangle": weather_extent,
+            })
+            area_item(item)
+            if index == 0:
+                # Pinned to the replay (Robin, 2026-11-26): this item drives the clock.
+                item.update({"startTime": start_iso, "stopTime": f"{last}T23:59:59Z", "currentTime": start_iso,
+                             "initialTimeSource": "start"})
+                timeline.append(item["id"])
+            catalog.append(item)
+            workbench.append(item["id"])
     for kind in map_layers:
         if kind.startswith("zones-") and kind[len("zones-"):] in FLOOD_ZONE_STYLES:
             scenario_name = kind[len("zones-"):]
@@ -588,7 +682,7 @@ def _water_surface_init(
         workbench.append(f"alzette-water-fees-{version}")
 
     query_id = ""
-    if czml_query is not None:
+    if czml_query is not None and water:
         query = "&".join(f"{key}={value}" for key, value in sorted(czml_query.items()))
         query_id = hashlib.md5(query.encode()).hexdigest()[:10]
         item_id = f"{WATER_SURFACE_ITEM_ID}-{query_id}"
@@ -609,9 +703,10 @@ def _water_surface_init(
         # name the reach; otherwise a reach switch would keep showing the old reach's buildings.
         reach = _current_reach_id()
         buildings_id = f"{buildings_id}-{reach}"
-        url_query = {**(czml_query or {}), "aoi": reach}  # the buildings endpoint ignores "aoi"
+        # Without gauge readings (a rain-only replay) the buildings are shown uncoloured.
+        url_query = {**(czml_query if water and czml_query else {}), "aoi": reach}  # the buildings endpoint ignores "aoi"
         name = "Alzette 3D buildings"
-        if czml_query is not None:
+        if czml_query is not None and water:
             name += " (orange: touched by water, red: fully flooded)"
         catalog.append({
             "id": buildings_id,
@@ -759,22 +854,24 @@ def terria_water_init_level(pfaffenthal_cm, hesperange_cm, livange_cm, buildings
 )
 def terria_water_init_date(selected_date, buildings, without):
     """
-    Terria init file that replays one day of stored gauge readings.
+    Terria init file that replays one day of stored gauge readings, or a period of whole days.
 
     Example: /terria-water-init/date/2026-10-05.json
+    A period (2026-11-30, Lagloire): /terria-water-init/date/2024-10-10_2024-10-16.json (at most 31 days).
     With /terria-water-init/buildings/date/... the 3D buildings are shown as well.
     /terria-water-init/date/2026-10-05/without/livange.json leaves gauges out of the level.
-    404 when no gauge reading is stored for that day, so the map is not sent to a
-    water surface that cannot load.
+    Without gauge readings, the replay shows the rain only (eddie_weather: the stations' 1 km map,
+    or the model rain per sub-catchment for older days); 404 when there is neither, so the map is
+    not sent to a replay that cannot load.
     """
     # pylint: disable=import-outside-toplevel
     from eddie_water_level import water_surface
 
     try:
-        datetime.strptime(selected_date, "%Y-%m-%d")
-    except ValueError:
-        return _bad_request("Invalid date. Use YYYY-MM-DD.")
-    query = {"date": selected_date}
+        span = _replay_span(selected_date)
+    except ValueError as exc:
+        return _bad_request(str(exc))
+    query = _replay_query(span)
     if without:
         try:
             _without({"without": without})
@@ -782,9 +879,21 @@ def terria_water_init_date(selected_date, buildings, without):
             return _bad_request(str(exc))
         query["without"] = without
 
-    times, _ = water_surface.gauge_stages(f"{selected_date}T00:00:00Z", f"{selected_date}T23:59:59Z")
+    times, _ = water_surface.gauge_stages(span["start_iso"], span["end_iso"])
     if not times:
-        return jsonify({"status": "no_data", "message": f"No gauge readings stored for {selected_date}."}), NOT_FOUND
+        try:
+            from eddie_weather.blueprint import prepare_rain_period
+
+            rain = prepare_rain_period(span["days"])
+            has_rain = bool(rain["station_days"] or rain["model_days"])
+        except Exception:  # pylint: disable=broad-except  # eddie_weather missing: no rain either
+            current_app.logger.exception("eddie_weather could not prepare the rain of %s", selected_date)
+            has_rain = False
+        what = span["first"] if not span["period"] else f"{span['first']} to {span['last']}"
+        if not has_rain:
+            return jsonify({"status": "no_data",
+                            "message": f"No gauge readings and no rain stored for {what}."}), NOT_FOUND
+        return _water_surface_init(query, buildings, water=False)
 
     return _water_surface_init(query, buildings)
 
@@ -1065,13 +1174,14 @@ def water_level_day(selected_date):
     from eddie_water_level.tasks import HESPERANGE_ID, PFAFFENTHAL_ID
 
     try:
-        datetime.strptime(selected_date, "%Y-%m-%d")
-    except ValueError:
-        return _bad_request("Invalid date. Use YYYY-MM-DD.")
+        span = _replay_span(selected_date)  # a day, or a period (2026-11-30, Lagloire)
+    except ValueError as exc:
+        return _bad_request(str(exc))
 
-    times, stages = water_surface.gauge_stages(f"{selected_date}T00:00:00Z", f"{selected_date}T23:59:59Z")
+    times, stages = water_surface.gauge_stages(span["start_iso"], span["end_iso"])
     if not times:
-        return jsonify({"status": "no_data", "message": f"No gauge readings stored for {selected_date}."}), NOT_FOUND
+        what = span["first"] if not span["period"] else f"{span['first']} to {span['last']}"
+        return jsonify({"status": "no_data", "message": f"No gauge readings stored for {what}."}), NOT_FOUND
 
     def rounded(values):
         return [None if value is None else round(value, 1) for value in values]
@@ -1083,6 +1193,32 @@ def water_level_day(selected_date):
         "hesperange_cm": rounded(stages[HESPERANGE_ID]),
         "livange_cm": rounded(stages[water_surface.LIVANGE_ID]),
     })
+
+
+@blueprint.route(
+    "/water-level/load-period",
+    methods=["POST"],
+)
+def water_level_load_period():
+    """
+    Load the gauge readings of a replay from heichwaasser.lu (tasks.load_water_level_period) in
+    the background, for days the gauge collector did not record (2026-11-30, Lagloire).
+
+    JSON: {"date": "2024-10-10"} or {"date": "2024-10-10_2024-10-16"} (at most 31 days).
+    Follow the returned task_id on GET /digital-twin-task-status/<task_id>; the task's result
+    says "no_data" when the service has no reading for those days.
+    """
+    # pylint: disable=import-outside-toplevel
+    from eddie_water_level.tasks import load_water_level_period
+
+    payload = request.get_json(silent=True) or {}
+    try:
+        span = _replay_span(str(payload.get("date", "")))
+    except ValueError as exc:
+        return _bad_request(str(exc))
+    task = load_water_level_period.delay(span["start_iso"], span["end_iso"])
+    return jsonify({"status": "processing", "task_id": task.id, "start": span["start_iso"],
+                    "end": span["end_iso"]}), ACCEPTED
 
 
 @blueprint.route(
