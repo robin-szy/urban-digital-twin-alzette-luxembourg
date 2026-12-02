@@ -187,9 +187,11 @@ class EnvVariable:  # pylint: disable=too-few-public-methods
         """
         return _get_bool_env_variable_func(var_name, default)
 
-    STATSNZ_API_KEY = _get_env_variable("STATSNZ_API_KEY")
-    LINZ_API_KEY = _get_env_variable("LINZ_API_KEY")
-    MFE_API_KEY = _get_env_variable("MFE_API_KEY")
+    # New Zealand data services, used only to fetch New Zealand vector data (get_data_using_geoapis);
+    # the Luxembourg twin never does, so they may be empty (None).
+    STATSNZ_API_KEY = _get_env_variable("STATSNZ_API_KEY", allow_empty=True)
+    LINZ_API_KEY = _get_env_variable("LINZ_API_KEY", allow_empty=True)
+    MFE_API_KEY = _get_env_variable("MFE_API_KEY", allow_empty=True)
 
     DATA_DIR_GEOSERVER = pathlib.Path(_get_env_variable("DATA_DIR_GEOSERVER"))
 

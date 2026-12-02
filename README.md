@@ -10,8 +10,9 @@ short path (e.g. `C:\dev\`) or run `git config --global core.longpaths true` fir
 1. **Clone** the repository (`git lfs install` once, then `git clone …`).
 2. **Data:** copy the data folder in, so that `data/raw/` sits next to this README.
    [`data/README.md`](data/README.md) lists the files it must contain.
-3. **Settings:** `cp .env.example .env`, then fill in the empty values (passwords of your choice; the
-   comments in the file explain each one).
+3. **Settings:** nothing to do. The first start creates `.env` from `.env.example` and generates the
+   database and GeoServer passwords into it. To change a setting, edit `.env` (`notepad .env` on Windows;
+   the comments in the file explain each one). Keep the file: the database is created with its password.
 4. **Start:**
 
    ```bash

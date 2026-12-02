@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 #
-# One command from a fresh clone (plus the data folder and .env) to the running Alzette digital twin.
+# One command from a fresh clone (plus the data folder) to the running Alzette digital twin; the first run
+# creates .env from .env.example and generates its passwords.
 #
 #   ./start.sh                 check, generate what is missing or outdated, build, start, wait until healthy
 #   ./start.sh --force         regenerate everything derived from the data folder, then start
@@ -42,10 +43,12 @@ STATIC_INPUTS="$RAW_DIR/static_geo"
 SECONDARY_RIVERS="$RAW_DIR/Rivers/cours-deau.gpkg"
 SECONDARY_RIVERS_URL="https://data.public.lu/fr/datasets/r/f657b6ab-1a82-460d-9162-3737673f8ce6"
 
-# .env keys that must be set and non-empty.
+# .env keys that must be set and non-empty. The two passwords are generated when empty (check_env).
+# (The New Zealand data-service keys STATSNZ_API_KEY, LINZ_API_KEY and MFE_API_KEY of the EDDIE
+# template are optional: the Luxembourg twin never calls those services.)
 REQUIRED_KEYS=(POSTGRES_DB POSTGRES_USER POSTGRES_PASSWORD POSTGRES_PORT
   GEOSERVER_HOST GEOSERVER_PORT GEOSERVER_ADMIN_NAME GEOSERVER_ADMIN_PASSWORD
-  BACKEND_HOST BACKEND_PORT WWW_PORT STATSNZ_API_KEY LINZ_API_KEY MFE_API_KEY)
+  BACKEND_HOST BACKEND_PORT WWW_PORT)
 
 # Files the data folder must contain (relative to data/raw).
 REQUIRED_DATA=(
@@ -69,6 +72,14 @@ HEALTHY_SERVICES=(db_postgres message_broker geoserver backend celery_worker ter
 
 # Docker Desktop on Windows needs C:/... host paths; Git Bash must not rewrite container paths.
 export MSYS_NO_PATHCONV=1
+
+# start.ps1 runs this script with TWIN_LAUNCHER=start.ps1: the messages then name PowerShell
+# commands and Windows paths, the ones its user types.
+if [[ "${TWIN_LAUNCHER:-}" == "start.ps1" ]]; then
+  SELF='.\start.ps1'
+else
+  SELF="./start.sh"
+fi
 
 # ---------------------------------------------------------------------------------------------------
 # Output
@@ -96,7 +107,12 @@ host_path() {
   if command -v cygpath > /dev/null; then cygpath -m "$1"; else echo "$1"; fi
 }
 
-usage() { sed -n '3,18p' "$0" | sed 's/^# \{0,1\}//'; }
+shown_path() {
+  # A path as its user writes it: C:\... under start.ps1.
+  if [[ "$SELF" != "./start.sh" ]] && command -v cygpath > /dev/null; then cygpath -w "$1"; else echo "$1"; fi
+}
+
+usage() { sed -n '3,19p' "$0" | sed 's/^# \{0,1\}//' | sed "s#\./start\.sh#${SELF//\\/\\\\}#g"; }
 
 # ---------------------------------------------------------------------------------------------------
 # .env: read without sourcing it and without ever printing a value
@@ -126,11 +142,16 @@ env_value() {
 PROJECT=${COMPOSE_PROJECT_NAME:-}
 COMPOSE=()
 
-setup_compose() {
+project_name() {
+  # The Compose project (prefix of the images and volumes): COMPOSE_PROJECT_NAME, default eddie_antarctica.
   if [[ -z "$PROJECT" ]]; then
     PROJECT=$(env_value COMPOSE_PROJECT_NAME)
     PROJECT=${PROJECT:-eddie_antarctica}
   fi
+}
+
+setup_compose() {
+  project_name
   BACKEND_IMAGE="${PROJECT}-backend"
   # docker-compose.override.yml holds the plugin mounts: with -f it must be listed explicitly.
   local files=(-f docker-compose.yml -f docker-compose.override.yml)
@@ -169,20 +190,94 @@ check_docker() {
   info "Docker Compose $version, daemon running"
 }
 
+edit_env_hint() {
+  # How to open .env in an editor, for the shell its user is in.
+  if [[ "$SELF" == "./start.sh" ]]; then echo "    nano .env      (or any text editor)"; else echo "    notepad .env"; fi
+}
+
+random_secret() {
+  # 32 letters and digits: nothing Compose, PostgreSQL URLs or GeoServer would read specially.
+  local secret=""
+  while [[ ${#secret} -lt 32 ]]; do
+    secret+=$(head -c 64 /dev/urandom | base64 | tr -dc 'A-Za-z0-9')
+  done
+  printf '%s' "${secret:0:32}"
+}
+
+set_env_value() {
+  # Set KEY=value in .env: replace the key's line(s), else append it. Keeps the file's line endings.
+  # Plain bash: Git for Windows' grep and awk hide or drop the CRs of CRLF lines.
+  local key=$1 value=$2 tmp="$ENV_FILE.tmp" crlf="" line done=0
+  [[ -n "$(tr -cd '\r' < "$ENV_FILE" | head -c 1)" ]] && crlf=$'\r'
+  {
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      line=${line%$'\r'}
+      if [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?${key}[[:space:]]*= ]]; then
+        line="$key=$value"
+        done=1
+      fi
+      printf '%s%s\n' "$line" "$crlf"
+    done < "$ENV_FILE"
+    [[ $done == 1 ]] || printf '%s=%s%s\n' "$key" "$value" "$crlf"
+  } > "$tmp" && mv "$tmp" "$ENV_FILE"
+}
+
+check_env_encoding() {
+  # Bash and Docker Compose read .env as UTF-8 without a byte-order mark. Windows PowerShell 5.1's
+  # ">" and Out-File write UTF-16, which neither can read; its Set-Content -Encoding UTF8 adds a BOM.
+  local head
+  head=$(od -An -tx1 -N3 "$ENV_FILE" | tr -d ' \n')
+  if [[ "$head" == fffe* || "$head" == feff* ]]; then
+    fail ".env is saved as UTF-16 (e.g. written with PowerShell's '>' or Out-File), which Docker cannot read." \
+      "Re-save it as UTF-8: open it with" "$(edit_env_hint)" \
+      "then File > Save as..., Encoding: UTF-8, and run $SELF again."
+  fi
+  if [[ "$head" == efbbbf ]]; then
+    tail -c +4 "$ENV_FILE" > "$ENV_FILE.tmp" && mv "$ENV_FILE.tmp" "$ENV_FILE"
+    info "Removed the byte-order mark at the start of .env (Docker Compose would misread the first key)"
+  fi
+}
+
+ensure_passwords() {
+  # The database and GeoServer passwords: generated when empty, unless a Docker volume was already
+  # initialised with a password (the volume keeps it; a new one would lock the services out).
+  local entry key volume generated=()
+  project_name
+  for entry in "POSTGRES_PASSWORD:antarctic_postgres_db_vol:database" \
+               "GEOSERVER_ADMIN_PASSWORD:antarctic_geoserver_data:GeoServer"; do
+    IFS=: read -r key volume _ <<< "$entry"
+    [[ -n "$(env_value "$key")" ]] && continue
+    if docker volume inspect "${PROJECT}_${volume}" > /dev/null 2>&1; then
+      fail "$key is empty in .env, but the ${entry##*:} volume ${PROJECT}_${volume} already exists" \
+        "and was created with a password. Put that password in .env:" "$(edit_env_hint)" \
+        "If it is lost, delete the volumes and start fresh (this ERASES the database and GeoServer data;" \
+        "the gauge history is downloaded again):" "    $SELF reset --volumes"
+    fi
+    set_env_value "$key" "$(random_secret)"
+    generated+=("$key")
+  done
+  if [[ ${#generated[@]} -gt 0 ]]; then
+    info "Generated ${generated[*]} in .env (random, kept there: the new volumes are created with them)"
+  fi
+}
+
 check_env() {
   step "Checking .env"
-  [[ -f "$ENV_FILE" ]] || fail ".env not found at $ENV_FILE." \
-    "Create it from the template and fill in the empty values:" \
-    "    cp .env.example .env" \
-    "(An older setup's EDDIE/eddie_antarctica/.env and api_keys.env can be merged into it:" \
-    "    cat EDDIE/eddie_antarctica/.env EDDIE/eddie_antarctica/api_keys.env > .env )"
+  if [[ ! -f "$ENV_FILE" ]]; then
+    [[ -f "$ROOT_DIR/.env.example" ]] || fail ".env and .env.example are both missing in $(shown_path "$ROOT_DIR")."
+    cp "$ROOT_DIR/.env.example" "$ENV_FILE"
+    info "Created $(shown_path "$ENV_FILE") from .env.example"
+  fi
+  check_env_encoding
+  ensure_passwords
   local missing=() key
   for key in "${REQUIRED_KEYS[@]}"; do
     [[ -n "$(env_value "$key")" ]] || missing+=("$key")
   done
   if [[ ${#missing[@]} -gt 0 ]]; then
     fail "These required keys are missing or empty in .env: ${missing[*]}" \
-      "Set them in $ENV_FILE (see .env.example for what each one is)."
+      "Set them in $(shown_path "$ENV_FILE") (.env.example says what each one is), e.g. with" \
+      "$(edit_env_hint)" "then run $SELF again."
   fi
   for key in POSTGRES_PORT GEOSERVER_PORT BACKEND_PORT WWW_PORT; do
     [[ "$(env_value "$key")" =~ ^[0-9]+$ ]] || fail "$key in .env must be a port number."
@@ -195,8 +290,8 @@ check_env() {
 }
 
 check_data() {
-  step "Checking the data folder ($DATA_DIR)"
-  [[ -d "$RAW_DIR" ]] || fail "The data folder is missing: $RAW_DIR does not exist." \
+  step "Checking the data folder ($(shown_path "$DATA_DIR"))"
+  [[ -d "$RAW_DIR" ]] || fail "The data folder is missing: $(shown_path "$RAW_DIR") does not exist." \
     "Copy the data folder into the repository root so that data/raw/ exists; see data/README.md for its layout."
   local missing=() file
   for file in "${REQUIRED_DATA[@]}"; do
@@ -364,7 +459,7 @@ wait_healthy() {
     done
     if [[ ${#failed[@]} -gt 0 ]]; then
       print_logs_of "${failed[@]}"
-      fail "Service(s) failed to start: ${failed[*]} (logs above)." "Fix the cause, then run ./start.sh again; './start.sh logs <service>' follows a service's log."
+      fail "Service(s) failed to start: ${failed[*]} (logs above)." "Fix the cause, then run $SELF again; '$SELF logs <service>' follows a service's log."
     fi
     if [[ ${#pending[@]} -eq 0 ]]; then
       info "All services healthy after $((SECONDS - started)) s"
@@ -391,7 +486,7 @@ check_http() {
     until curl -fs -m 10 "$url" > /dev/null; do
       tries=$((tries + 1))
       [[ $tries -lt 12 ]] ||
-        fail "The ${name%%|*} is running but does not answer at $url." "Is the port free on this computer? './start.sh logs' shows the services' logs."
+        fail "The ${name%%|*} is running but does not answer at $url." "Is the port free on this computer? '$SELF logs' shows the services' logs."
       sleep 5
     done
   done
@@ -404,7 +499,7 @@ start() {
       --force|--rebuild) FORCE=1 ;;
       --no-generate) generate_step=0 ;;
       -h|--help) usage; exit 0 ;;
-      *) fail "Unknown option: $1" "Run ./start.sh help for the options." ;;
+      *) fail "Unknown option: $1" "Run $SELF help for the options." ;;
     esac
     shift
   done
@@ -439,8 +534,8 @@ start() {
   echo "  GeoServer                $geoserver"
   echo "  Gauge collector          http://localhost:5002/status"
   echo
-  echo "  ./start.sh logs [service]   follow the logs      ./start.sh status   service health"
-  echo "  ./start.sh stop             stop the twin        ./start.sh reset    delete generated files"
+  echo "  $SELF logs [service]   follow the logs      $SELF status   service health"
+  echo "  $SELF stop             stop the twin        $SELF reset    delete generated files"
   echo
   echo "  On the first start the worker loads the base data and the gauge collector fetches the"
   echo "  water-level history in the background: give them a few minutes."
@@ -486,7 +581,7 @@ reset() {
     done < "$STAGED_LIST"
     rm -f "$STAGED_LIST"
   fi
-  info "Done. ./start.sh regenerates everything."
+  info "Done. $SELF regenerates everything."
 }
 
 main() {
@@ -515,7 +610,7 @@ main() {
       ;;
     start) shift || true; start "$@" ;;
     -*) start "$@" ;;
-    *) fail "Unknown command: $command" "Run ./start.sh help for the commands." ;;
+    *) fail "Unknown command: $command" "Run $SELF help for the commands." ;;
   esac
 }
 

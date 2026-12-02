@@ -17,6 +17,9 @@
                                  delete the generated files (never data\ or .env)
     .\start.ps1 help
 
+  The first run creates .env from .env.example and generates its database and GeoServer passwords;
+  edit it with: notepad .env
+
   If PowerShell refuses to run scripts, run it as:
     powershell -ExecutionPolicy Bypass -File .\start.ps1
 #>
@@ -57,5 +60,7 @@ if (-not $bash) {
 
 # Forward slashes: bash's dirname does not split C:\... paths.
 $script = (Join-Path $PSScriptRoot "start.sh") -replace '\\', '/'
+# start.sh then words its messages for PowerShell (.\start.ps1, notepad .env, C:\... paths).
+$env:TWIN_LAUNCHER = "start.ps1"
 & $bash $script @args
 exit $LASTEXITCODE
