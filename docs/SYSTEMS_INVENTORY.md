@@ -1,12 +1,12 @@
 # Systems inventory: Alzette digital twin
 
-State as of 2026-11-16, after the Casual / In-depth UI work and the In-depth panel restructure. Paths are relative to the repository root;
+State as of 2026-12-02 (see "Map changes of 2026-12-02" below), after the Casual / In-depth UI work and the In-depth panel restructure. Paths are relative to the repository root;
 `EDDIE/…` is `EDDIE/eddie_antarctica/…`.
 
 **UI**: where a system can be used from the map. *Casual* is the simple panel (`terriajs/casual-ui.js`),
 *In-depth* the full panels (`terriajs/water-level-control.js`), *Terria* the generic TerriaJS catalogue / workbench.
 In-depth paths read *Category ▸ control*; the central panel's categories are, in order, **Time, Rain, River,
-Terrain & Buildings, Names**; the **Flood** tick box in River opens the Flood panel (collapsibles **Floods** and **Zones**).
+Terrain & Buildings, Names**; the **Floods** tick box in River opens the Floods panel (collapsibles **Floods** and **Zones**).
 **Status**: functional · data-blocked (works, but the data it needs is missing on this machine) · backend-only
 (configured by environment variables, needs a restart) · dead (unused code).
 
@@ -18,20 +18,25 @@ Terrain & Buildings, Names**; the **Flood** tick box in River opens the Flood pa
 | Mode selection (entry screen, mode switch) | `EDDIE/terriajs/twin-mode.js` | Entry screen; Casual / In-depth switch at the top of the map | Mode (remembered in localStorage) | Functional (new) |
 | Casual panel | `EDDIE/terriajs/casual-ui.js` | Casual | Day, play / pause, timeline; 5 on/off buttons; **panel position** (drag by the top bar, mouse or touch; kept on screen and in localStorage `casual-panel-position`; double-click the bar or ↺ to reset) | Functional |
 | Shared twin state and API (`window.AlzetteTwin`) | `EDDIE/terriajs/water-level-control.js` | Used by both modes | – | Functional (new) |
-| In-depth central panel and movable panels | `water-level-control.js` (`build`, `makePanel`) | In-depth | Panel position / size, open categories (kept); the River ▸ Flood tick box opens / closes the Flood panel (state kept) | Functional |
+| In-depth central panel and movable panels | `water-level-control.js` (`build`, `makePanel`) | In-depth | Panel position / size, open categories (kept); the River ▸ Floods tick box opens / closes the Floods panel (state kept) | Functional |
 | 3D water surface (animated mesh, flow arrows, velocity on hover) | `water-level-control.js` (`buildLevel`, `updateWater`); backend `eddie_water_level/water_surface.py`, `flood_grid.py`, `flood_sections.py`, `rem.py` | Casual *Show river*; In-depth River ▸ Water surface, River ▸ River panel | Show / hide; flow arrows; **ripple size, ripple period, wave strength, animation fps** (new) | Functional |
 | Gauge levels: live, manual, per-gauge use, fly to gauge | `water-level-control.js`; `eddie_water_level/blueprint.py` (`/water-level/*`) | In-depth River ▸ River panel, Time ▸ Live replay panel; Casual *Back to now* | Stage per gauge, common slider, gauges used, **live check interval** (new) | Functional |
 | Gauge collector service (heichwaasser.lu → `water_level_history`) | `gauge_collector/` (port 5002, every 15 min) | Indirect (live level, replay days) | `COLLECT_INTERVAL_MIN` | Functional, backend-only (its HTTP API has no CORS, so it is not called from the map) |
 | Day replay of stored gauge readings | `water-level-control.js` (`replayDay`); `/terria-water-init/date/…` | Casual date + play / pause / timeline; In-depth Time ▸ Data replay panel | Day, **playback speed** (new), gauges used | Functional |
-| Flood scenarios HQ10 / HQ100 / HQextreme (water fills the official extent) | `water-level-control.js` (`setScenario`); `water_surface.scenario_wse` | In-depth Flood panel ▸ Floods | Scenario | Functional |
-| Flood report (per scenario, HTML) | `eddie_buildings/flood_report.py` (`/flood-report/…`) | In-depth Flood panel ▸ Floods (link) | – | Functional |
-| Flood zones (official HWGK 2021 hazard maps) | **new** `/flood-zones/<scenario>.geojson` (`eddie_water_level/blueprint.py`) | Casual *Show flood areas* (HQ100); In-depth Flood panel ▸ Zones (HQ10, HQ100, HQextreme) | Which zones | Functional |
-| 3D buildings coloured by flooding | `eddie_buildings/buildings_3d.py` (`/buildings-3d.czml`) | Casual *Show buildings*; In-depth Terrain & Buildings ▸ Buildings | Show / hide | Functional |
+| Flood scenarios HQ10 / HQ100 / HQextreme (water fills the official extent) | `water-level-control.js` (`setScenario`); `water_surface.scenario_wse` | In-depth Floods panel ▸ Floods | Scenario | Functional |
+| Flood report (per scenario, HTML) | `eddie_buildings/flood_report.py` (`/flood-report/…`) | In-depth Floods panel ▸ Floods (link) | – | Functional |
+| Flood zones (official HWGK 2021 hazard maps) | `/flood-zones/<scenario>.geojson` (`eddie_water_level/blueprint.py`); colour: `FLOOD_ZONE_STYLE` there, the only definition (dark purple `#4b1d6e`, fill opacity 0.35, outline `#2a0d40`), also sent in `/map-layers/status.json` for the Zones legend | Casual *Show flood areas* (HQ100); In-depth Floods panel ▸ Zones (HQ10, HQ100, HQextreme, with a colour swatch) | Which zones | Functional |
+| 3D buildings coloured by flooding | `eddie_buildings/buildings_3d.py` (`/buildings-3d.czml`) | Casual *Show buildings*; In-depth Terrain & Buildings ▸ Buildings | Show / hide | Functional; statuses read "none", "touched", "footprint fully covered" (was "fully flooded") |
+| POIs inside buildings (building description) | `buildings_3d.building_pois` (spatial join, once per reach) on `place_names.building_pois`; template section in `terriajs/flood-cost-popup.js` | Click a building: section *POIs inside this building* (name, category in its legend colour, OSM class), only when it has some | – | Functional (new) |
+| Secondary rivers and streams (display only, no water) | `eddie_buildings/secondary_rivers.py` (`/secondary-rivers.czml`), layer kind `secondary-rivers` in the init files; data `data/raw/Rivers/cours-deau.gpkg` (AGE "Cours d'eau", data.public.lu, CC0), downloaded by `start.sh` when missing | Casual *Show river* (with the water); In-depth River ▸ Secondary rivers & streams | Show / hide | Functional (new); without the data file the toggle is disabled and the console warns |
+| Base map: official orthophoto | `terriajs/catalog.json` (`baseMaps`): composite of OpenStreetMap (fallback, under) and geoportail.lu `ortho_latest` tiles (WMTS `GLOBAL_WEBMERCATOR_4_V3`, Web Mercator); only these two base maps are offered | Terria's Map settings | Base map | Functional (new); attribution "© ACT, geoportail.lu, CC0" and "© OpenStreetMap contributors" |
+| POI legend | `water-level-control.js` (`renderOverlays`); categories and colours from **new** `/place-names/legend.json` (`place_names.CATEGORY_RGBA`, the points' own mapping) | Both modes, map's bottom-left corner, while names are shown (collapsible, state kept) | Open / closed | Functional (new) |
+| Simulation mode and time player | `water-level-control.js` ("Simulation or live": `simulating`, `holdSimulationClock`, `updateSimulationState`) | Both modes: *SIMULATION* badge on the map during a flood scenario or a level set by hand; *Hide / Show time player* button (state in localStorage `wl-time-player-collapsed`) | Time player shown / hidden | Functional (new) |
 | Flood-cost building popup (Devika) | `EDDIE/terriajs/flood-cost-popup.js`; `eddie_flood_costs/flood_costs/blueprint.py` | Click a building; comparison box (In-depth only) | HQ10 / HQ100 comparison | Data-blocked: no cost lookup loaded here (`/flood-costs/*` answers 503), so the popup shows "N/A" |
-| Flood damage totals per scenario | `/flood-costs/summary/<scenario>.json` | In-depth Flood panel ▸ Floods, under the report link | – | Wired; data-blocked as above (shows "Damage estimate unavailable") |
+| Flood damage totals per scenario | `/flood-costs/summary/<scenario>.json` | In-depth Floods panel ▸ Floods, under the report link | – | Wired; data-blocked as above (shows "Damage estimate unavailable") |
 | Place names (streets, other) | `eddie_buildings/place_names.py` | Casual *Show place names* (both kinds); In-depth Names | Which kinds | Functional |
 | Terrain: LiDAR 3D terrain tiles | `EDDIE/scripts/prepare_dem.py`, `setup_terrain.sh`, `build_lidar_terrain.sh` (run by `start.sh`); `/terrain/…` | Always on | DEM, height offset (scripts) | Functional, backend-only |
-| Orthophoto grayscale | `water-level-control.js` (`applyTerrain`) | In-depth Terrain & Buildings ▸ Terrain panel | On / off | Functional |
+| Orthophoto grayscale | `water-level-control.js` (`applyTerrain`: the lowest imagery layer and the orthophoto above its fallback) | In-depth Terrain & Buildings ▸ Terrain panel | On / off | Functional |
 | Slope shading | `eddie_water_level/slope_shading.py` | In-depth Terrain & Buildings ▸ Terrain panel | Start angle, full angle, colour, opacity | Functional |
 | REM view (height above the river, contours) | `eddie_water_level/rem.py` | In-depth Terrain & Buildings ▸ REM view (style in the Terrain panel) | Contour interval, opacity | Functional |
 | Sun filter (tint from the sun's position at the time shown) | `water-level-control.js` (`SUN`, `sunTint`) | In-depth Time ▸ Show sun, Time ▸ Sun settings panel | Dawn / dusk length, day / dawn / night tint strength | Functional |
@@ -44,6 +49,38 @@ Terrain & Buildings, Names**; the **Flood** tick box in River opens the Flood pa
 | Base data ingest (PostGIS `base_*` tables) | `eddie_base_data/` | None (runs at worker start) | `force` | Partly data-blocked: only buildings and HQ10 / HQ100 extents are present here |
 | GeoServer layer catalogue | `EDDIE/lib/eddie/src/eddie/geoserver/terria_catalogs.py`; `/terria-catalog.json` | Terria catalogue | – | Functional |
 | Data layer availability | **new** `/map-layers/status.json` | Drives the In-depth / Casual notes and the Water fees toggle | – | Functional (new) |
+
+## Map changes of 2026-12-02
+
+- **POIs in building descriptions.** For each building of the reach, the place, water-area and landmark
+  points (`place_names.BUILDING_POI_CATEGORIES`, before decluttering, so a point the map leaves out still
+  counts) inside its 2D footprint, or up to 1 m outside it (on the wall, given to the nearest building only),
+  are found with two geopandas spatial joins when the buildings' packets are built (cached per reach). They
+  are the building's `pois_inside` property (`{count, items}`: an object, since CZML would read a list as
+  time intervals), shown by the building popup as *POIs inside this building*; buildings without POIs have
+  no section. One entry per name and category (OSM maps some features twice).
+- **Secondary rivers.** Official AGE network, layers *Primäre* and *Sekundäre Gewässer*; left out: the
+  intermittent streams (unnamed), piped stretches (`Tuyaux` = 1), and the Alzette (simulated as 3D water),
+  by name and, for unnamed pieces, by lying along it (≥ 50 % within 20 m). Its tributaries stay (only their
+  last 2 km are simulated). Cut to the reach's area like the buildings. Yellow lines clamped to the terrain;
+  labels every 800 m (≥ 500 m apart, longest rivers first), clamped to the ground, never hidden by buildings,
+  smaller with distance and hidden beyond 6 km.
+- **Orthophoto.** Fallback: OpenStreetMap is drawn under the orthophoto, so it shows outside Luxembourg and
+  wherever the orthophoto's tiles fail (service down); the app keeps working. A base map chosen earlier and
+  stored in the browser no longer replaces it (`enabledBaseMaps`).
+- **Wording.** "Fully flooded" → "Footprint fully covered" (building status, buildings legend, buildings layer
+  name, flood report); the Flood button → **Floods**.
+- **Flood zones** dark purple (one definition, see above).
+- **Time controller.** Cause: a flood scenario or a level set by hand is drawn from an init file whose water
+  starts at "now" and holds for 24 h at speed 1, so Terria's clock kept running in real time under the
+  simulation, looking like the live view; and the live check (every 1–30 min) kept writing the latest gauge
+  readings into the River panel over the simulated values. Now, during a simulation, the live check is
+  suspended, the clock plays the rise to the simulated level and then stops on it (also after a press on play),
+  and a *SIMULATION* badge is shown (Casual's status line says it too). Leaving it (Live level, Back to now,
+  unticking the scenario) checks the live readings again and lets the clock run. Day replays (Casual and
+  In-depth) are not simulations and keep their clock, play / pause and speed.
+- **Collapsible time player.** The button in the map's bottom-left overlays hides Terria's timeline (the map
+  takes its place); showing it again makes Cesium's bar measure its width again.
 
 ## In-depth UI restructure (2026-11-16)
 
@@ -96,4 +133,6 @@ Set in `EDDIE/docker-compose.override.yml`, applied on restart; they shape preco
   update a water view already on the map (the existing behaviour).
 - **Tests.** `EDDIE/terriajs/tests/mode_checks.js` runs with Node (the `terria_map` container has it); the pytest wrapper is
   `EDDIE/tests/test_twin_modes_frontend.py` and skips without Node. It checks the Casual panel's clamping and stored position,
-  where every In-depth control lives, and that the Flood tick box opens and closes its panel without changing the flood state.
+  where every In-depth control lives, and that the Floods tick box opens and closes its panel without changing the flood state;
+  since 2026-12-02 also the secondary rivers following Casual *Show river*, the new controls and overlays, and the
+  Simulation badge and suspended live check during a flood scenario.
