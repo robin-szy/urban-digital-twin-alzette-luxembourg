@@ -2,7 +2,9 @@
 
 Everything in `data/` except this README is git-ignored: the raw data is copied in by hand on each
 computer. `./start.sh` checks it before starting and stops with the list of anything missing.
-It only **reads** `data/raw/`; nothing in it is modified or overwritten.
+It only **reads** `data/raw/`; nothing in it is modified or overwritten. The one exception is the
+optional `Rivers/cours-deau.gpkg`, which `./start.sh` downloads when it is missing (never replacing
+an existing file).
 
 ## Layout
 
@@ -23,6 +25,9 @@ data/
 │   │   └── HWGK2021_HQext/HWGK2021_HQext.shp (+ …)
 │   ├── Communes/
 │   │   └── communes4326.geojson               optional  commune boundaries (flood reports per commune)
+│   ├── Rivers/
+│   │   └── cours-deau.gpkg                    optional  official river network (secondary rivers layer);
+│   │                                                    downloaded by start.sh when missing
 │   └── static_geo/                            optional  model inputs, copied into
 │                                                        EDDIE/eddie_antarctica/src/static/geo/ (see below)
 └── flood_costs/                               created by start.sh: working folder of the flood-cost pipeline
@@ -39,6 +44,7 @@ data/
 | `inspire_building3d/*.gml` | data.public.lu, "INSPIRE - Annex III Theme Buildings - Building 3D", one file per commune |
 | `HWGK2021_HQ10/100/ext` | data.public.lu, flood hazard maps 2021 (`hwgk2021-hq10.zip`, `-hq100.zip`, `-hqext.zip`, unzipped) |
 | `communes4326.geojson` | data.public.lu, "Limites administratives du Grand-Duché de Luxembourg" |
+| `Rivers/cours-deau.gpkg` | data.public.lu, "Cours d'eau" (Administration de la gestion de l'eau, CC0): https://data.public.lu/fr/datasets/cours-deau/ . `./start.sh` downloads it when missing from the dataset's stable link https://data.public.lu/fr/datasets/r/f657b6ab-1a82-460d-9162-3737673f8ce6 ; by hand: download that link into `data/raw/Rivers/cours-deau.gpkg`. Delete the file to fetch the latest version on the next start. Layers "Primäre Gewässer" and "Sekundäre Gewässer" are drawn (names in `FIRST_TOPO`); without the file the layer is simply unavailable |
 
 ### `static_geo/` (optional)
 

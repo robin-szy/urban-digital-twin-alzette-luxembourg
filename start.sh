@@ -37,6 +37,10 @@ FLOOD_COSTS_DIR="$DATA_DIR/flood_costs"
 RAW_DEM="$RAW_DIR/filled_dem.tif"
 RIVER_KM="$RAW_DIR/River_kilometers/kilometrage-des-cours-deau.gpkg"
 STATIC_INPUTS="$RAW_DIR/static_geo"
+# Secondary rivers and streams (optional, display only): the official network of the Administration de
+# la gestion de l'eau, data.public.lu "Cours d'eau" (CC0). Downloaded when missing; never overwritten.
+SECONDARY_RIVERS="$RAW_DIR/Rivers/cours-deau.gpkg"
+SECONDARY_RIVERS_URL="https://data.public.lu/fr/datasets/r/f657b6ab-1a82-460d-9162-3737673f8ce6"
 
 # .env keys that must be set and non-empty.
 REQUIRED_KEYS=(POSTGRES_DB POSTGRES_USER POSTGRES_PASSWORD POSTGRES_PORT
@@ -211,6 +215,26 @@ check_data() {
   [[ -z "$pointer" ]] || fail "Git LFS files were not downloaded (e.g. ${pointer#"$ROOT_DIR"/})." \
     "Install Git LFS (https://git-lfs.com), then run in the repository:" "    git lfs install && git lfs pull"
   info "All ${#REQUIRED_DATA[@]} required files present"
+}
+
+fetch_secondary_rivers() {
+  # The secondary rivers layer's data, downloaded into data/raw/Rivers/ when missing (the only file
+  # start.sh adds to data/raw; an existing one is never replaced). Without it the layer is unavailable.
+  [[ -s "$SECONDARY_RIVERS" ]] && { info "Secondary rivers: data/raw/Rivers/cours-deau.gpkg present"; return 0; }
+  if ! command -v curl > /dev/null; then
+    warn "curl is missing: cannot download the secondary rivers; the layer stays unavailable (see data/README.md)."
+    return 0
+  fi
+  info "Downloading the secondary rivers (data.public.lu, Cours d'eau) into data/raw/Rivers/cours-deau.gpkg"
+  mkdir -p "$(dirname "$SECONDARY_RIVERS")"
+  local partial="$SECONDARY_RIVERS.part"
+  if curl -fsSL --retry 2 -m 300 -o "$partial" "$SECONDARY_RIVERS_URL" &&
+     [[ "$(head -c 15 "$partial" 2> /dev/null)" == "SQLite format 3" ]]; then
+    mv "$partial" "$SECONDARY_RIVERS"
+  else
+    rm -f "$partial"
+    warn "The secondary rivers could not be downloaded; the layer stays unavailable (see data/README.md)."
+  fi
 }
 
 # ---------------------------------------------------------------------------------------------------
@@ -389,6 +413,7 @@ start() {
   check_docker
   check_env
   check_data
+  fetch_secondary_rivers
   setup_compose
   if [[ $generate_step == 1 ]]; then
     generate

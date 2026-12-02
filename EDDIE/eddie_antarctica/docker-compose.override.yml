@@ -17,6 +17,8 @@ services:
       - ./data/rem:/app/data/rem
       - ../../data/raw/Flood_hazard:/app/data/flood_hazard:ro
       - ../../data/raw/Communes:/app/data/communes:ro
+      # Secondary rivers and streams (AGE "Cours d'eau", downloaded by start.sh); optional
+      - ../../data/raw/Rivers:/app/data/rivers:ro
       - ../../eddie_base_data/eddie_base_data:/venv/lib/python3.11/site-packages/eddie_base_data:ro
       - ../../eddie_building_population/eddie_building_population:/venv/lib/python3.11/site-packages/eddie_building_population:ro
       - ../../eddie_water_fees/eddie_water_fees:/venv/lib/python3.11/site-packages/eddie_water_fees:ro
@@ -56,6 +58,7 @@ services:
       - SLOPE_SHADING_FULL_DEG=${SLOPE_SHADING_FULL_DEG:-60}
       # OpenStreetMap extract: river channel and place names
       - OSM_GPKG=/app/data/buildings/luxembourg.gpkg
+      - SECONDARY_RIVERS_GPKG=/app/data/rivers/cours-deau.gpkg
       - BUILDINGS_GPKG=/app/data/buildings/ACT2023v2_Buildings3d_Footprints.gpkg
       - TERRAIN_DEM=/app/data/terrain/dem_merged.tif
       # 3D terrain: the LiDAR DEM with ellipsoid heights (NG95 + EGM2008), built once by
