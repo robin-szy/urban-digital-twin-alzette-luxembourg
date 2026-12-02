@@ -20,17 +20,59 @@
         "item": {
           "id": "basemap-geoportail-ortho-latest",
           "name": "Orthophoto Luxembourg (latest, geoportail.lu)",
-          "type": "wmts",
-          "url": "https://wmts1.geoportail.lu/opendata/service",
-          "layer": "ortho_latest",
-          "attribution": "Orthophoto © Administration du cadastre et de la topographie (ACT), geoportail.lu, CC0",
-          "opacity": 1.0
+          "type": "composite",
+          "members": [
+            {
+              "type": "open-street-map",
+              "url": "https://tile.openstreetmap.org/",
+              "fileExtension": "png",
+              "subdomains": [],
+              "maximumLevel": 19,
+              "attribution": "\u00a9 <a href=\"https://www.openstreetmap.org/copyright\">OpenStreetMap</a> contributors",
+              "id": "basemap-geoportail-ortho-fallback",
+              "name": "OpenStreetMap (under the orthophoto)"
+            },
+            {
+              "id": "basemap-geoportail-ortho-latest-tiles",
+              "name": "Orthophoto Luxembourg (latest)",
+              "type": "open-street-map",
+              "url": "https://wmts1.geoportail.lu/opendata/wmts/ortho_latest/GLOBAL_WEBMERCATOR_4_V3/",
+              "fileExtension": "jpeg",
+              "subdomains": [],
+              "maximumLevel": 21,
+              "rectangle": {
+                "west": 5.72,
+                "south": 49.4379,
+                "east": 6.5462,
+                "north": 50.1851
+              },
+              "attribution": "Orthophoto: \u00a9 Administration du cadastre et de la topographie (ACT), <a href=\"https://www.geoportail.lu\">geoportail.lu</a>, CC0"
+            }
+          ]
         },
         "image": "build/TerriaJS/images/bing-aerial.png",
         "contrastColor": "#ffffff"
+      },
+      {
+        "item": {
+          "type": "open-street-map",
+          "url": "https://tile.openstreetmap.org/",
+          "fileExtension": "png",
+          "subdomains": [],
+          "maximumLevel": 19,
+          "attribution": "\u00a9 <a href=\"https://www.openstreetmap.org/copyright\">OpenStreetMap</a> contributors",
+          "id": "basemap-openstreetmap",
+          "name": "OpenStreetMap"
+        },
+        "image": "build/TerriaJS/images/openstreetmap.png",
+        "contrastColor": "#000000"
       }
     ],
     "defaultBaseMapId": "basemap-geoportail-ortho-latest",
-    "previewBaseMapId": "basemap-geoportail-ortho-latest"
+    "previewBaseMapId": "basemap-geoportail-ortho-latest",
+    "enabledBaseMaps": [
+      "basemap-geoportail-ortho-latest",
+      "basemap-openstreetmap"
+    ]
   }
 }
