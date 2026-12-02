@@ -65,6 +65,32 @@ CATEGORY_RGBA = {
     "landmark": [255, 160, 80, 255],
 }
 
+# What each category is called on the map: the POI legend and the building descriptions use these
+# with CATEGORY_RGBA, so both always match the points (GET /place-names/legend.json).
+CATEGORY_LABELS = {
+    "street": "Street",
+    "place": "Place",
+    "river": "River or stream",
+    "water": "Water area",
+    "landmark": "Landmark",
+}
+# Examples shown with the label in the legend.
+CATEGORY_HINTS = {
+    "street": "one point per street",
+    "place": "city, town, village, suburb, …",
+    "river": "a point every 300 m along it",
+    "water": "lake, pond, reservoir, …",
+    "landmark": "church, museum, monument, station, park, …",
+}
+
+# The layer (kind) each category's points are in.
+CATEGORY_KINDS = {"street": "streets", "place": "other", "river": "other", "water": "other", "landmark": "other"}
+
+# POIs listed in a building's description: those inside its footprint, or at most this far outside
+# it (a point mapped on the wall). River points lie along the river lines, not in buildings.
+BUILDING_POI_CATEGORIES = ("place", "water", "landmark")
+BUILDING_POI_EDGE_M = 1.0
+
 # OSM place classes, most important first.
 PLACE_CLASSES = ["city", "town", "suburb", "village", "hamlet", "neighbourhood", "locality", "farm", "island"]
 
@@ -115,40 +141,51 @@ def _street_points(area) -> list:
     return points
 
 
-def _other_points(area) -> list:
+def _other_candidates(area, with_rivers: bool = True) -> list:
+    """
+    Every "other" name point before decluttering: (name, category, point, priority, OSM class).
+    The OSM class (e.g. museum, village) is kept for the building descriptions.
+    """
     points = []
     for layer in ("gis_osm_places_free", "gis_osm_places_a_free"):
         places = _read(layer, area)
         places = places[places["fclass"].isin(PLACE_CLASSES)]
         for _, row in places.iterrows():
-            points.append((row["name"], "place", row.geometry.representative_point(), PLACE_CLASSES.index(row["fclass"])))
+            points.append((row["name"], "place", row.geometry.representative_point(), PLACE_CLASSES.index(row["fclass"]),
+                           row["fclass"]))
 
-    ways = _read("gis_osm_waterways_free", area)
-    ways = ways[ways["fclass"].isin(WATERWAY_CLASSES)]
-    for name, group in ways.groupby("name"):
-        merged = group.geometry.unary_union
-        if isinstance(merged, MultiLineString):
-            merged = linemerge(merged)
-        for part in getattr(merged, "geoms", [merged]):
-            distances = np.arange(RIVER_STEP_M / 2, part.length, RIVER_STEP_M) if part.length > RIVER_STEP_M else [part.length / 2]
-            for distance in distances:
-                point = part.interpolate(distance)
-                if area.contains(point):
-                    points.append((name, "river", point, 10))
+    if with_rivers:
+        ways = _read("gis_osm_waterways_free", area)
+        ways = ways[ways["fclass"].isin(WATERWAY_CLASSES)]
+        for name, group in ways.groupby("name"):
+            merged = group.geometry.unary_union
+            if isinstance(merged, MultiLineString):
+                merged = linemerge(merged)
+            for part in getattr(merged, "geoms", [merged]):
+                distances = np.arange(RIVER_STEP_M / 2, part.length, RIVER_STEP_M) if part.length > RIVER_STEP_M else [part.length / 2]
+                for distance in distances:
+                    point = part.interpolate(distance)
+                    if area.contains(point):
+                        points.append((name, "river", point, 10, None))
 
     waters = _read("gis_osm_water_a_free", area)
     for _, row in waters.iterrows():
-        points.append((row["name"], "water", row.geometry.representative_point(), 20))
+        points.append((row["name"], "water", row.geometry.representative_point(), 20, row["fclass"]))
 
     for layer in ("gis_osm_pofw_free", "gis_osm_pofw_a_free"):
         for _, row in _read(layer, area).iterrows():
-            points.append((row["name"], "landmark", row.geometry.representative_point(), 30))
+            points.append((row["name"], "landmark", row.geometry.representative_point(), 30, row["fclass"]))
     for layer in ("gis_osm_pois_free", "gis_osm_pois_a_free", "gis_osm_transport_free"):
         features = _read(layer, area)
         features = features[features["fclass"].isin(LANDMARK_CLASSES)]
         for _, row in features.iterrows():
-            points.append((row["name"], "landmark", row.geometry.representative_point(), 31 + LANDMARK_CLASSES.index(row["fclass"])))
+            points.append((row["name"], "landmark", row.geometry.representative_point(),
+                           31 + LANDMARK_CLASSES.index(row["fclass"]), row["fclass"]))
     return points
+
+
+def _other_points(area) -> list:
+    return [(name, category, point, priority) for name, category, point, priority, _ in _other_candidates(area)]
 
 
 def _declutter(points: list, spacing: float) -> list:
@@ -201,6 +238,51 @@ def name_points(kind: str) -> gpd.GeoDataFrame:
         geometry=[point for _, _, point in kept],
         crs=2169,
     ).to_crs(4326)
+
+
+def css_colour(category: str) -> str:
+    """CATEGORY_RGBA of a category as a CSS colour."""
+    red, green, blue, alpha = CATEGORY_RGBA[category]
+    return f"rgba({red},{green},{blue},{alpha / 255:.2f})"
+
+
+def legend() -> list:
+    """
+    The POI legend: every category with its label, colour and layer, from CATEGORY_RGBA and
+    CATEGORY_LABELS (the mapping the points are drawn with), in the order of CATEGORY_RGBA.
+    Categories drawn in the same colour (river, water area) stay separate entries.
+    """
+    return [
+        {"category": category, "label": CATEGORY_LABELS[category], "hint": CATEGORY_HINTS[category],
+         "colour": css_colour(category), "rgba": CATEGORY_RGBA[category], "kind": CATEGORY_KINDS[category]}
+        for category in CATEGORY_RGBA
+    ]
+
+
+def building_pois(area) -> gpd.GeoDataFrame:
+    """
+    Points of interest that may lie in buildings: every place, water area and landmark name point
+    in the area (BUILDING_POI_CATEGORIES), before decluttering, so a point the map leaves out
+    because another is close still counts. OSM often maps the same feature as a point and as an
+    area: the buildings keep one entry per name and category (buildings_3d.building_pois).
+
+    Returns
+    -------
+    gpd.GeoDataFrame
+        Columns name, category, kind (OSM class, e.g. museum) and geometry (EPSG:2169 points).
+    """
+    if not OSM_GPKG.is_file():
+        raise FileNotFoundError(f"OpenStreetMap extract not found: {OSM_GPKG}.")
+    rows = [
+        (name, category, kind or "", point)
+        for name, category, point, _, kind in _other_candidates(area, with_rivers=False)
+        if category in BUILDING_POI_CATEGORIES and not point.is_empty
+    ]
+    return gpd.GeoDataFrame(
+        pd.DataFrame([row[:3] for row in rows], columns=["name", "category", "kind"]),
+        geometry=[row[3] for row in rows],
+        crs=2169,
+    )
 
 
 # ============================================================

@@ -7,10 +7,17 @@
   var SCENARIOS = ["hq10", "hq100", "hqextreme"];
   function label(s) { return s === "hqextreme" ? "HQextreme" : s.toUpperCase(); }
   var PREFIX = "fc_popup_";
+  // Points of interest inside the building's footprint (eddie_buildings.buildings_3d.building_pois):
+  // the building's pois_inside property, {count, items: [{name, category, colour, kind}]}, present only
+  // when there are some; each in its category's colour on the map (the POI legend's).
+  var POIS = '{{#pois_inside.count}}<h4>POIs inside this building</h4><ul>{{#pois_inside.items}}' +
+    '<li><span style="color:{{colour}}">&#9679;</span> <strong>{{name}}</strong> – {{category}}' +
+    '{{#kind}} ({{kind}}){{/kind}}</li>{{/pois_inside.items}}</ul>{{/pois_inside.count}}';
   var BODY = '<h3>Building Flood Damage</h3><p><strong>Provisional · 2010 EUR</strong></p>' +
     '<p><strong>Building ID:</strong> {{fc_popup_id}}<br>' +
     '<strong>Building category:</strong> {{fc_popup_category}}<br>' +
     '<strong>Building footprint area:</strong> {{fc_popup_area}}</p>' +
+    POIS +
     SCENARIOS.map(function (s) {
       return '{{#fc_popup_' + s + '_show}}<h4>' + label(s) + '</h4>' +
         '<p><strong>Estimated flood damage: {{fc_popup_' + s + '_damage}}</strong><br>' +

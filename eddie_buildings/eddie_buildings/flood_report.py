@@ -40,8 +40,8 @@ COLUMNS = [
     ("footprint_area_in_flood_zone_m2", "Footprint area inside the flooded area (m²)"),
     ("touched_buildings", "Touched buildings (orange)"),
     ("touched_footprint_area_m2", "Footprint area of touched buildings (m²)"),
-    ("fully_flooded_buildings", "Fully flooded buildings (red)"),
-    ("fully_flooded_footprint_area_m2", "Footprint area of fully flooded buildings (m²)"),
+    ("fully_flooded_buildings", "Buildings with footprint fully covered (red)"),
+    ("fully_flooded_footprint_area_m2", "Footprint area of buildings with footprint fully covered (m²)"),
 ]
 
 
@@ -189,7 +189,7 @@ def report_html(report: dict, csv_url: str, generated: str) -> str:
   <div class="card">Footprint area of affected buildings<b>{_cell(total['affected_footprint_area_m2'])} m²</b></div>
   <div class="card">Footprint area inside the flooded area<b>{_cell(total['footprint_area_in_flood_zone_m2'])} m²</b></div>
   <div class="card touched">Touched buildings (orange)<b>{_cell(total['touched_buildings'])}</b>{_cell(total['touched_footprint_area_m2'])} m² footprint</div>
-  <div class="card full">Fully flooded buildings (red)<b>{_cell(total['fully_flooded_buildings'])}</b>{_cell(total['fully_flooded_footprint_area_m2'])} m² footprint</div>
+  <div class="card full">Footprint fully covered (red)<b>{_cell(total['fully_flooded_buildings'])}</b>{_cell(total['fully_flooded_footprint_area_m2'])} m² footprint</div>
 </div>
 <h2>By municipality</h2>
 {per_municipality}
@@ -203,7 +203,7 @@ def report_html(report: dict, csv_url: str, generated: str) -> str:
   1 km from the river).</p>
   <p>Buildings: ACT national building footprints 2023. A building is affected when its footprint touches the
   flooded area, and counts in the municipality that holds its centre. Touched (orange): the ground under part of the
-  footprint is below the water surface. Fully flooded (red): the ground under the whole footprint is below it.</p>
+  footprint is below the water surface. Footprint fully covered (red): the ground under the whole footprint is below it.</p>
 </div>
 </body>
 </html>

@@ -86,7 +86,7 @@ FLOODED_RGBA = [220, 40, 40, 255]
 
 # Flood status of a building: no water, footprint touched / partly in the water, fully in the water.
 FLOOD_NONE, FLOOD_TOUCHED, FLOOD_FULL = 0, 1, 2
-FLOOD_STATUS_TEXT = {FLOOD_NONE: "none", FLOOD_TOUCHED: "touched", FLOOD_FULL: "fully flooded"}
+FLOOD_STATUS_TEXT = {FLOOD_NONE: "none", FLOOD_TOUCHED: "touched", FLOOD_FULL: "footprint fully covered"}
 FLOOD_STATUS_RGBA = {FLOOD_NONE: BUILDING_RGBA, FLOOD_TOUCHED: TOUCHED_RGBA, FLOOD_FULL: FLOODED_RGBA}
 
 # Water fees (2026-12-02, user request): the buildings coloured the way the flood status colours
@@ -732,6 +732,53 @@ def build_czml(height_m: float = BUILDING_HEIGHT_M, levels: dict | None = None,
     return czml
 
 
+def building_pois(buildings: gpd.GeoDataFrame, reach_key=None) -> dict:
+    """
+    The points of interest of each building (place_names.building_pois): those inside its 2D
+    footprint, and those up to place_names.BUILDING_POI_EDGE_M outside it (mapped on the wall),
+    each given to the nearest building only. Both joins use geopandas' spatial index, once per
+    reach (the result is part of the cached packets).
+
+    Returns
+    -------
+    dict
+        Building index -> {"count": n, "items": [{name, category, colour, kind}, ...]}, only for
+        buildings with POIs. One item per name and category (OSM often maps a feature twice: as a
+        point and as an area), sorted by category then name. Empty when the OSM extract is missing.
+    """
+    from eddie_buildings import place_names  # pylint: disable=import-outside-toplevel  # it imports this module
+
+    try:
+        pois = place_names.building_pois(_area_for(reach_key))
+    except FileNotFoundError:
+        return {}
+    if pois.empty or buildings.empty:
+        return {}
+    footprints = gpd.GeoDataFrame(geometry=buildings.to_crs(2169).geometry.values, index=buildings.index, crs=2169)
+    inside = gpd.sjoin(pois, footprints, how="inner", predicate="within")
+    rest = pois.loc[~pois.index.isin(inside.index)]
+    matched = inside
+    if not rest.empty:
+        near = gpd.sjoin_nearest(rest, footprints, how="inner", max_distance=place_names.BUILDING_POI_EDGE_M)
+        matched = pd.concat([inside, near])
+    matched = matched[~matched.index.duplicated(keep="first")]  # a point between two buildings: the first
+
+    order = list(place_names.CATEGORY_RGBA)
+    result = {}
+    for building, group in matched.groupby("index_right"):
+        items = {}
+        for _, poi in group.iterrows():
+            items.setdefault((poi["category"], poi["name"]), {
+                "name": poi["name"],
+                "category": place_names.CATEGORY_LABELS[poi["category"]],
+                "colour": place_names.css_colour(poi["category"]),
+                "kind": str(poi["kind"]).replace("_", " "),
+            })
+        listed = [items[key] for key in sorted(items, key=lambda key: (order.index(key[0]), key[1]))]
+        result[building] = {"count": len(listed), "items": listed}
+    return result
+
+
 @functools.lru_cache(maxsize=8)  # AOI change: was 4, now keyed by height AND reach
 def _static_packets(height_m: float, reach_key=None) -> tuple:
     """
@@ -752,6 +799,8 @@ def _static_packets(height_m: float, reach_key=None) -> tuple:
     # The terrain tiles hold ellipsoid heights (DEM + geoid): the buildings stand on them with the same offset.
     centres = buildings.to_crs(2169).geometry.centroid
     height_offset = pd.Series(terrain_height_offset(centres.x.to_numpy(), centres.y.to_numpy()), index=buildings.index)
+    # POIs inside each footprint, shown in the building's description (flood-cost-popup.js).
+    pois = building_pois(buildings, reach_key)
 
     packets = []
     for index, building in buildings.iterrows():
@@ -789,6 +838,9 @@ def _static_packets(height_m: float, reach_key=None) -> tuple:
             "HQ100": _flood_text(building["flooded_hq100"]),
             "HQextreme": _flood_text(building["flooded_hqextreme"]),
         })
+        if index in pois:
+            # An object, not a list: CZML reads a list as time intervals of one value.
+            properties["pois_inside"] = pois[index]
 
         packets.append((index, {
             "id": f"building-{index}",

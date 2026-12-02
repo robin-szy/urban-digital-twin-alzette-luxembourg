@@ -82,6 +82,39 @@ def place_names_czml(kind):
 
 
 @blueprint.route(
+    "/place-names/legend.json",
+    methods=["GET"],
+)
+def place_names_legend():
+    """
+    The POI legend: each category of the place name points with its label, colour (the mapping the
+    points are drawn with, place_names.CATEGORY_RGBA) and layer ("streets" or "other").
+    """
+    # pylint: disable=import-outside-toplevel
+    from eddie_buildings import place_names
+
+    return jsonify({"status": "success", "categories": place_names.legend()})
+
+
+@blueprint.route(
+    "/secondary-rivers.czml",
+    methods=["GET"],
+)
+def secondary_rivers_czml():
+    """
+    Secondary rivers and streams of the current reach (official AGE network), as CZML: yellow lines
+    clamped to the terrain with name labels. Display only. 404 when the data file is missing.
+    """
+    # pylint: disable=import-outside-toplevel
+    from eddie_buildings import secondary_rivers
+
+    try:
+        return jsonify(secondary_rivers.build_czml())
+    except FileNotFoundError as exc:
+        return jsonify({"status": "error", "message": str(exc)}), NOT_FOUND
+
+
+@blueprint.route(
     "/flood-report/<scenario>.<extension>",
     methods=["GET"],
 )
