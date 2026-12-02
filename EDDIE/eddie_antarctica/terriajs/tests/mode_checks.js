@@ -188,6 +188,14 @@ function microtasks() {
   assert(win.location.hash.indexOf("layers/zones-hq100/") >= 0, "flood zones in the init file: " + win.location.hash);
   assert(win.location.hash.indexOf("names/streets,other/") >= 0, "place names in the init file: " + win.location.hash);
   assert(win.location.hash.indexOf("rain") < 0, "rain left out: " + win.location.hash);
+  // Casual "Show river" switches the secondary rivers with the water.
+  assert(win.location.hash.indexOf("secondary-rivers") < 0, "secondary rivers off with the river: " + win.location.hash);
+  win.CasualUI.toggle(twin, "river");
+  await microtasks();
+  equal(twin.getState().layers.river, true, "river shown again");
+  assert(win.location.hash.indexOf("secondary-rivers") >= 0, "secondary rivers on with the river: " + win.location.hash);
+  assert(/simulation, not live data/.test(casual.statusText({ scenario: "hq100", layers: {} })), "scenario named a simulation");
+  assert(/simulation, not live data/.test(casual.statusText({ mode: "MANUAL", layers: {} })), "manual level named a simulation");
 
   // Switching mode changes only what is shown, never the state.
   var before = JSON.stringify(twin.getState().layers);
@@ -271,6 +279,33 @@ function microtasks() {
   equal(floodPanel.style.display, "none", "Flood panel closed again");
   equal(doc.byId("water-level-control-layer-zones-hq10").checked, true, "closing the panel keeps the flood state");
   doc.byId("water-level-control-layer-zones-hq10").checked = false;
+
+  // 2026-12-02: secondary rivers in River, "Floods" label, flood zone legend, map overlays.
+  assert(within("water-level-control-layer-secondary-rivers", bodyOf("river")), "secondary rivers in the River category");
+  equal(doc.byId("water-level-control-layer-secondary-rivers").checked, true, "secondary rivers on by default");
+  equal(floodBox.parentNode.children[1].textContent, "Floods", "the flood button reads Floods");
+  assert(within("water-level-control-zones-legend", bodyOf("zones")), "flood zone legend in Zones");
+  ["wl-map-overlay", "wl-poi-legend", "wl-simulation", "wl-time-player-toggle"].forEach(function (id) {
+    assert(doc.byId(id), "map overlay built: " + id);
+  });
+  equal(doc.byId("wl-poi-legend").style.display, "none", "POI legend hidden while no names are shown");
+
+  // A flood scenario is a simulation: badge shown, live check paused; unticking it ends it.
+  var badge = doc.byId("wl-simulation");
+  equal(badge.style.display, "none", "no Simulation badge in the live view");
+  var hq100Box = doc.byId("water-level-control-hq100");
+  hq100Box.checked = true;
+  hq100Box.dispatchEvent({ type: "change" });
+  equal(badge.style.display, "", "Simulation badge during a flood scenario");
+  assert(/SIMULATION.*HQ100/.test(badge.textContent), "badge names the scenario: " + badge.textContent);
+  // The Live replay panel (its info line shares the panel's id) says that live updates are paused.
+  function texts(node) {
+    return [node.textContent || ""].concat((node.children || []).map(texts)).join(" ");
+  }
+  assert(/paused while a simulation/.test(texts(doc.byId("water-level-control-live"))), "live updates said to be paused");
+  hq100Box.checked = false;
+  hq100Box.dispatchEvent({ type: "change" });
+  equal(badge.style.display, "none", "badge gone once the scenario is unticked");
 
   var readyEvents = win.events.filter(function (event) { return event.type === "alzette-twin-ready"; });
   equal(readyEvents.length, 1, "the panels finished building");

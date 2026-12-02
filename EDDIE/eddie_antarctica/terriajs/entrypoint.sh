@@ -45,27 +45,28 @@ fi
 if ! grep -q "water-level-control.js" wwwroot/index.html
 then
   sed -i \
-    's#</body>#<script src="/water-level-control.js?v=42"></script></body>#' \
+    's#</body>#<script src="/water-level-control.js?v=43"></script></body>#' \
     wwwroot/index.html
 fi
 # Refresh the query version when this page already contains an older injection.
-sed -i 's#src="/water-level-control.js?v=[^"]*"#src="/water-level-control.js?v=42"#g' wwwroot/index.html
+sed -i 's#src="/water-level-control.js?v=[^"]*"#src="/water-level-control.js?v=43"#g' wwwroot/index.html
 # Inject the mode selection (entry screen, Casual / In-depth switch) and the Casual mode panel.
 for SCRIPT in twin-mode.js casual-ui.js
 do
   if ! grep -q "$SCRIPT" wwwroot/index.html
   then
-    sed -i "s#</body>#<script src=\"/$SCRIPT?v=1\"></script></body>#" wwwroot/index.html
+    sed -i "s#</body>#<script src=\"/$SCRIPT?v=2\"></script></body>#" wwwroot/index.html
   fi
+  sed -i "s#src=\"/$SCRIPT?v=[^\"]*\"#src=\"/$SCRIPT?v=2\"#g" wwwroot/index.html
 done
 # Add only the optional flood-cost popup adapter; existing page scripts stay intact.
 if [[ -f "wwwroot/flood-cost-popup.js" ]]; then
   SUBBED=$(envsubst "$ENV_VARS_TO_FILL" < "wwwroot/flood-cost-popup.js")
   echo "$SUBBED" > "wwwroot/flood-cost-popup.js"
   if ! grep -q 'src="/flood-cost-popup.js' wwwroot/index.html; then
-    sed -i 's#</body>#<script src="/flood-cost-popup.js?v=4"></script></body>#' wwwroot/index.html
+    sed -i 's#</body>#<script src="/flood-cost-popup.js?v=5"></script></body>#' wwwroot/index.html
   fi
-  sed -i 's#src="/flood-cost-popup.js?v=[^"]*"#src="/flood-cost-popup.js?v=4"#g' wwwroot/index.html
+  sed -i 's#src="/flood-cost-popup.js?v=[^"]*"#src="/flood-cost-popup.js?v=5"#g' wwwroot/index.html
 fi
 # Falling rain over the 3D map (eddie_weather): its own script, after the water-level control.
 if ! grep -q 'src="/weather-rain3d.js' wwwroot/index.html

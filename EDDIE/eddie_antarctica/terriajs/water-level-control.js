@@ -48,7 +48,10 @@
   var mapLayers = { rain: true, "zones-hq10": false, "zones-hq100": false, "zones-hqextreme": false, fees: false,
     // AOI change (2026-11-25): the current reach's centerline and area ("Area of interest" category).
     // 2026-12-02: the centerline comes with its tributaries (baby blue); the area is the watersheds.
-    "aoi-centerline": false, "aoi-watersheds": false };
+    "aoi-centerline": false, "aoi-watersheds": false,
+    // 2026-12-02: the secondary rivers and streams (yellow lines with their names), display only. On
+    // with the river (Casual "Show river" switches both); left out by the backend without its data.
+    "secondary-rivers": true };
   // Refresh number of the day replay's rainfall, raised once its interpolation has been computed.
   var rainVersion = 0;
   // The 3D water surface (and its arrows) shown; hidden without reloading anything.
@@ -373,6 +376,10 @@
       animateTo(name, name, name);
     } else if (baseLevel) {
       animateTo(baseLevel.pf, baseLevel.he, baseLevel.li);
+    }
+    if (!name && live) {
+      // Live updates were suspended during the scenario: catch up with the latest readings.
+      refreshLive();
     }
   }
 
@@ -1154,6 +1161,7 @@
 
     var Cesium = cesiumClasses();
     var plan = water.plan;
+    holdSimulationClock(t, plan);
     var level = null;
     var next = null;
     if (plan && Cesium) {
@@ -1198,15 +1206,27 @@
     return start + "-" + full + "-" + colour.slice(1).toLowerCase();
   }
 
-  // Grayscale base map (the lowest imagery layer) and the slope shading layer's style and opacity.
+  // The orthophoto's tiles (catalog.json): it lies over a fallback layer, so it is not always the lowest.
+  var ORTHO_TILES = "geoportail.lu/opendata/wmts/ortho";
+
+  function isOrthophoto(layer) {
+    var provider = layer && layer.imageryProvider;
+    var url = provider && (provider.url || (provider._resource && provider._resource.url));
+    return typeof url === "string" && url.indexOf(ORTHO_TILES) >= 0;
+  }
+
+  // Grayscale base map (the lowest imagery layer, and the orthophoto above its fallback) and the slope
+  // shading layer's style and opacity.
   function applyTerrain(t, scene) {
     var layers = scene.imageryLayers;
     if (layers && layers.length) {
       var saturation = terrainSettings.grayscale ? 0 : 1;
-      var base = layers.get(0);
-      if (base.saturation !== saturation) {
-        base.saturation = saturation;
-        scene.requestRender();
+      for (var index = 0; index < layers.length; index++) {
+        var base = layers.get(index);
+        if ((index === 0 || isOrthophoto(base)) && base.saturation !== saturation) {
+          base.saturation = saturation;
+          scene.requestRender();
+        }
       }
     }
     var item = (t.workbench.items || []).find(function (i) { return i.uniqueId === SLOPE_ITEM_ID; });
@@ -1513,6 +1533,14 @@
         var changed = !liveLevel || liveLevel.pf !== data.pfaffenthal_cm || liveLevel.he !== data.hesperange_cm ||
           liveLevel.li !== data.livange_cm;
         liveLevel = { pf: data.pfaffenthal_cm, he: data.hesperange_cm, li: data.livange_cm };
+        if (simulating()) {
+          // A simulation is shown: its values stay; unticking the scenario returns to this level.
+          if (scenario && live) {
+            baseLevel = liveLevel;
+          }
+          updateSimulationState();
+          return;
+        }
         ui.liveInfo.textContent =
           "Latest reading " + data.datetime.replace("T", " ").slice(0, 16) +
           ": Pfaffenthal " + data.pfaffenthal_cm + ", Hesperange " + data.hesperange_cm +
@@ -1552,6 +1580,7 @@
   function setMode(mode) {
     ui.mode.textContent = mode;
     ui.mode.style.background = MODE_COLOURS[mode] || "#555";
+    updateSimulationState();
     notifyChange();
   }
 
@@ -1561,7 +1590,9 @@
     }
     // The rainfall status is checked again too, so "no live rainfall" goes away once data is published.
     liveTimer = setInterval(function () {
-      refreshLive();
+      if (!simulating()) {
+        refreshLive();  // suspended while a simulation is shown (see "Simulation or live")
+      }
       refreshLayerStatus();
     }, waterSettings.pollMin * 60 * 1000);
   }
@@ -1996,6 +2027,21 @@
       .catch(function () { /* backend unreachable: keep what is shown */ });
   }
 
+  var secondaryRiversWarned = false;
+
+  // Swatch of the flood zones in the Zones collapsible, in the colour the backend draws them with
+  // (FLOOD_ZONE_STYLE in eddie_water_level/blueprint.py, sent by /map-layers/status.json).
+  function showZoneLegend(style) {
+    if (!ui.zoneLegend || !style || !style.fill) {
+      return;
+    }
+    var swatch = ui.zoneLegend.firstChild.firstChild;
+    swatch.style.background = style.fill;
+    swatch.style.opacity = String(Math.min(1, (Number(style["fill-opacity"]) || 0.35) + 0.4));
+    swatch.style.boxShadow = style.stroke ? "inset 0 0 0 1.5px " + style.stroke : "";
+    ui.zoneLegend.style.display = "";
+  }
+
   function refreshLayerStatus() {
     refreshAoiStatus();  // AOI change: the current reach's module states (see above)
     return fetch(BACKEND_URL + "/map-layers/status.json")
@@ -2015,6 +2061,18 @@
         }
         ui.feesLayer.disabled = !data.fees;
         ui.feesLayer.parentNode.title = data.fees ? "" : "Run the water-fee model first (Water-fee model panel).";
+        // Secondary rivers: without their data file the backend leaves the layer out; say so once.
+        var riversMissing = data.secondary_rivers === false;
+        if (riversMissing && !secondaryRiversWarned) {
+          secondaryRiversWarned = true;
+          console.warn("Secondary rivers layer unavailable: data/raw/Rivers/cours-deau.gpkg is missing " +
+            "(./start.sh downloads it; see data/README.md).");
+        }
+        if (ui.secondaryRivers) {
+          ui.secondaryRivers.disabled = riversMissing;
+          ui.secondaryRivers.parentNode.title = riversMissing ? "Unavailable: the secondary rivers' data file is missing." : "";
+        }
+        showZoneLegend(data.flood_zone_style);
         if (!replayDate) {
           // The note is shown only while there is really no live rainfall; it is cleared as soon as there is.
           setRainInfo(mapLayers.rain && !data.rain_live ? "No live rainfall is published yet." : "");
@@ -2049,6 +2107,238 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Simulation or live (2026-12-02). A flood scenario or a water level set by hand is a simulation:
+  // its init file starts the water at "now" and Terria's clock kept running in real time after it,
+  // so the time player under the map ticked like the live view, and the live check kept writing the
+  // latest gauge readings into the River panel over the simulated level. While a simulation is shown:
+  //   - the live check is suspended (refreshLive is not called; the panel says so),
+  //   - the clock plays the rise to the simulated level, then stops on it (holdSimulationClock),
+  //   - a "Simulation" badge is shown on the map (both modes).
+  // Leaving it (Live level, Back to now, unticking the scenario) checks the live readings again and
+  // lets the clock run; a day replay keeps its own clock (play / pause, speed) as before.
+  // ---------------------------------------------------------------------------
+  function simulating() {
+    return !replayDate && (!!scenario || !live);
+  }
+
+  var simulationShown = false;
+
+  function updateSimulationState() {
+    var now = simulating();
+    if (simulationShown && !now) {
+      if (!replayDate) {
+        // Back to the live view: its clock runs in real time again.
+        var t = findTerria();
+        if (t && t.timelineClock) {
+          t.timelineClock.shouldAnimate = true;
+        }
+      }
+      if (ui.liveInfo) {
+        ui.liveInfo.textContent = replayDate ? "A day is replayed: press Live level to return to the latest readings." :
+          "Checking the latest gauge readings…";
+      }
+    }
+    simulationShown = now;
+    if (ui.liveInfo && now) {
+      ui.liveInfo.textContent = "Live updates are paused while a simulation is shown (" +
+        (scenario ? scenario.toUpperCase() + " flood scenario" : "water level set by hand") + ").";
+    }
+    renderOverlays();
+  }
+
+  // Once the water reached the simulated level, stop the clock on it (also after a press on play).
+  function holdSimulationClock(t, plan) {
+    var clock = t && t.timelineClock;
+    if (!simulating() || !clock || !plan || !plan.frames || !plan.frames.length) {
+      return;
+    }
+    var end = plan.frames[plan.frames.length - 1].ms;
+    var JulianDate = clock.currentTime.constructor;
+    var shown = JulianDate.toDate(clock.currentTime).getTime();
+    if (shown > end || (shown === end && clock.shouldAnimate)) {
+      clock.shouldAnimate = false;
+      clock.currentTime = JulianDate.fromDate(new Date(end));
+      if (t.currentViewer && t.currentViewer.notifyRepaintRequired) {
+        t.currentViewer.notifyRepaintRequired();
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Map overlays (2026-12-02), stacked in the map's bottom-left corner above its credits, in both
+  // modes: the time player toggle, the Simulation badge and the POI legend.
+  // ---------------------------------------------------------------------------
+  // Collapsed time player (Terria's timeline under the map), kept in localStorage.
+  var TIME_PLAYER_KEY = "wl-time-player-collapsed";
+  var TIME_PLAYER_SELECTOR = ".tjs-timeline__timeline";
+  var POI_LEGEND_KEY = "wl-poi-legend-open";
+  // The map's credits line stays visible under the overlays.
+  var OVERLAY_BOTTOM_PX = 36;
+  var overlay = null;
+  // GET /place-names/legend.json: the categories and colours the name points are drawn with.
+  var poiLegend = null;
+  var poiLegendLoading = false;
+
+  function query(selector) {
+    return typeof document.querySelector === "function" ? document.querySelector(selector) : null;
+  }
+
+  function storedFlag(key, fallback) {
+    try {
+      var value = localStorage.getItem(key);
+      return value === null ? fallback : value === "1";
+    } catch (e) {
+      return fallback;
+    }
+  }
+
+  function storeFlag(key, value) {
+    try {
+      localStorage.setItem(key, value ? "1" : "0");
+    } catch (e) { /* storage unavailable */ }
+  }
+
+  function buildOverlays() {
+    overlay = { root: element("div", "wl-overlay") };
+    overlay.root.id = "wl-map-overlay";
+
+    // POI legend: a collapsible box, one row per category in the points' own colours.
+    overlay.legend = element("div", "wl-poi-legend");
+    overlay.legend.id = "wl-poi-legend";
+    overlay.legendHead = element("button", "wl-poi-legend-head", "Points of interest");
+    overlay.legendHead.type = "button";
+    overlay.legendHead.id = "wl-poi-legend-toggle";
+    overlay.legendBody = element("div", "wl-poi-legend-body");
+    overlay.legend.appendChild(overlay.legendHead);
+    overlay.legend.appendChild(overlay.legendBody);
+    function showLegendBody(open) {
+      overlay.legendHead.setAttribute("aria-expanded", open ? "true" : "false");
+      overlay.legendBody.style.display = open ? "" : "none";
+    }
+    showLegendBody(storedFlag(POI_LEGEND_KEY, true));
+    overlay.legendHead.addEventListener("click", function () {
+      var open = overlay.legendBody.style.display === "none";
+      showLegendBody(open);
+      storeFlag(POI_LEGEND_KEY, open);
+    });
+    overlay.root.appendChild(overlay.legend);
+
+    overlay.simulation = element("div", "wl-simulation");
+    overlay.simulation.id = "wl-simulation";
+    overlay.simulation.setAttribute("role", "status");
+    overlay.root.appendChild(overlay.simulation);
+
+    overlay.timeToggle = element("button", "wl-time-toggle");
+    overlay.timeToggle.type = "button";
+    overlay.timeToggle.id = "wl-time-player-toggle";
+    overlay.timeToggle.addEventListener("click", function () {
+      setTimePlayerCollapsed(overlay.timeToggle.getAttribute("aria-expanded") === "true");
+    });
+    overlay.root.appendChild(overlay.timeToggle);
+
+    document.body.appendChild(overlay.root);
+    setTimePlayerCollapsed(storedFlag(TIME_PLAYER_KEY, false));
+  }
+
+  function setTimePlayerCollapsed(collapsed) {
+    document.body.classList.toggle("wl-time-collapsed", collapsed);
+    storeFlag(TIME_PLAYER_KEY, collapsed);
+    overlay.timeToggle.textContent = collapsed ? "▴ Show time player" : "▾ Hide time player";
+    overlay.timeToggle.setAttribute("aria-expanded", collapsed ? "false" : "true");
+    if (!collapsed) {
+      // Cesium's timeline bar measures its width only when resized: let it measure the shown bar again.
+      setTimeout(function () {
+        var t = findTerria();
+        var clock = t && t.timelineClock;
+        ((clock && clock.onTick && clock.onTick._scopes) || []).forEach(function (scope) {
+          if (scope && typeof scope.resize === "function" && scope._topDiv) {
+            try { scope.resize(); } catch (e) { /* a bar that cannot resize keeps its size */ }
+          }
+        });
+        window.dispatchEvent(new Event("resize"));
+      }, 50);
+    }
+    renderOverlays();
+  }
+
+  // The legend's categories, from the backend (the same mapping the points are drawn with).
+  function loadPoiLegend() {
+    if (poiLegend || poiLegendLoading) {
+      return;
+    }
+    poiLegendLoading = true;
+    fetch(BACKEND_URL + "/place-names/legend.json")
+      .then(function (response) { return response.json(); })
+      .then(function (data) {
+        if (data.status === "success" && Array.isArray(data.categories)) {
+          poiLegend = data.categories;
+        }
+      })
+      .catch(function () { /* backend unreachable: tried again while names are shown */ })
+      .then(function () {
+        poiLegendLoading = false;
+        renderOverlays();
+      });
+  }
+
+  // Where the overlays go: the map is drawn under Terria's side panel, so its visible part starts at
+  // the bottom dock (time player and credits, aligned with the visible map), else right of the side
+  // panel. Returns the left edge and the distance from the window's bottom (px).
+  function overlayAnchor() {
+    var timeline = query(TIME_PLAYER_SELECTOR);
+    var dock = timeline && timeline.parentNode && timeline.parentNode.parentNode;
+    var rect = dock && dock.getBoundingClientRect ? dock.getBoundingClientRect() : null;
+    if (rect && rect.width) {
+      return { left: rect.left, bottom: window.innerHeight - rect.top + 8 };
+    }
+    var side = query("[class*=SidePanelContainer]");
+    var sideRect = side && side.getBoundingClientRect ? side.getBoundingClientRect() : null;
+    return { left: sideRect && sideRect.width ? sideRect.right + 12 : 0, bottom: OVERLAY_BOTTOM_PX };
+  }
+
+  function renderOverlays() {
+    if (!overlay) {
+      return;
+    }
+    // Simulation badge.
+    var simulation = simulating();
+    overlay.simulation.style.display = simulation ? "" : "none";
+    if (simulation) {
+      overlay.simulation.textContent = "SIMULATION · " +
+        (scenario ? scenario.toUpperCase() + " flood scenario" : "water level set by hand") + " — not live data";
+    }
+    // POI legend: while the place name points are shown, with the categories of the layers shown.
+    var kinds = Object.keys(showNames).filter(function (kind) { return showNames[kind]; });
+    if (kinds.length && !poiLegend) {
+      loadPoiLegend();
+    }
+    var entries = (poiLegend || []).filter(function (entry) { return kinds.indexOf(entry.kind) >= 0; });
+    overlay.legend.style.display = entries.length ? "" : "none";
+    var signature = entries.map(function (entry) { return entry.category; }).join(",");
+    if (overlay.legendBody.getAttribute("data-categories") !== signature) {
+      overlay.legendBody.setAttribute("data-categories", signature);
+      overlay.legendBody.textContent = "";
+      entries.forEach(function (entry) {
+        var row = element("div", "wl-poi-legend-row");
+        var dot = element("span", "wl-poi-dot");
+        dot.style.background = entry.colour;
+        row.appendChild(dot);
+        row.appendChild(document.createTextNode(entry.label));
+        if (entry.hint) {
+          row.title = entry.label + ": " + entry.hint;
+          row.appendChild(element("span", "wl-poi-hint", entry.hint));
+        }
+        overlay.legendBody.appendChild(row);
+      });
+    }
+    // The toggle only while Terria shows a time player (it has one only with time-dependent layers).
+    overlay.timeToggle.style.display = query(TIME_PLAYER_SELECTOR) ? "" : "none";
+    var anchor = overlayAnchor();
+    overlay.root.style.left = Math.max(0, anchor.left) + 10 + "px";
+    overlay.root.style.bottom = Math.max(0, anchor.bottom) + "px";
+  }
+
+  // ---------------------------------------------------------------------------
   // Shared state and public API (window.AlzetteTwin), used by the Casual mode (casual-ui.js) and the
   // mode selector (twin-mode.js). Both modes act on the same state: a layer switched in one is
   // switched in the other, and the date shown stays when the mode changes.
@@ -2072,7 +2362,7 @@
     var state = layerState();
     var boxes = {
       rain: [state.rain], river: [state.river], buildings: [state.buildings], zones: [state.zones],
-      streets: [showNames.streets], other: [showNames.other]
+      streets: [showNames.streets], other: [showNames.other], "secondary-rivers": [mapLayers["secondary-rivers"]]
     };
     Object.keys(layerBoxes).forEach(function (key) {
       if (boxes[key] && layerBoxes[key].checked !== boxes[key][0]) {
@@ -2139,7 +2429,12 @@
     } else if (name === "river") {
       showWater = on;
       updateWater();
-      notifyChange();
+      if (mapLayers["secondary-rivers"] !== on) {
+        // The secondary rivers go with the river (Casual "Show river"); In-depth switches them on their own.
+        toggleMapLayer("secondary-rivers", on);
+      } else {
+        notifyChange();
+      }
     }
   }
 
@@ -2295,7 +2590,27 @@
     ".wl-panel .wl-field{display:block;margin:4px 0}",
     ".wl-panel .wl-field>span{display:block;font-size:12px;opacity:.8;margin-bottom:2px}",
     ".wl-tooltip{position:fixed;z-index:2000;pointer-events:none;background:rgba(32,38,52,0.95);color:#e8ecf2;",
-    "padding:3px 8px;border-radius:4px;font:12px/1.4 Nunito,\"Segoe UI\",sans-serif;white-space:nowrap}"
+    "padding:3px 8px;border-radius:4px;font:12px/1.4 Nunito,\"Segoe UI\",sans-serif;white-space:nowrap}",
+    // Map overlays (bottom-left of the map): POI legend, Simulation badge, time player toggle.
+    ".wl-overlay{position:fixed;z-index:900;display:flex;flex-direction:column;align-items:flex-start;gap:6px;",
+    "pointer-events:none;font:12px/1.4 Nunito,\"Segoe UI\",sans-serif;max-width:calc(100vw - 20px)}",
+    ".wl-overlay>*{pointer-events:auto;box-shadow:0 2px 8px rgba(0,0,0,0.35)}",
+    ".wl-poi-legend{background:rgba(32,38,52,0.92);color:#e8ecf2;border-radius:6px;padding:4px 10px 6px;max-width:260px}",
+    ".wl-poi-legend-head{display:flex;align-items:center;gap:6px;width:100%;cursor:pointer;border:0;background:none;",
+    "color:inherit;padding:2px 0;font:inherit;font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;",
+    "opacity:.8;text-align:left}",
+    ".wl-poi-legend-head::before{content:\"\\25be\";display:inline-block;width:10px}",
+    ".wl-poi-legend-head[aria-expanded=false]::before{content:\"\\25b8\"}",
+    ".wl-poi-legend-row{display:flex;align-items:center;gap:6px;padding:1px 0}",
+    ".wl-poi-hint{opacity:.6;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}",
+    ".wl-poi-dot{display:inline-block;flex:0 0 auto;width:10px;height:10px;border-radius:50%;",
+    "box-shadow:0 0 0 1.5px rgba(30,30,30,0.8)}",
+    ".wl-simulation{background:#b3261e;color:#fff;font-weight:700;letter-spacing:.04em;padding:4px 10px;border-radius:12px}",
+    ".wl-time-toggle{cursor:pointer;border:0;border-radius:12px;padding:3px 10px;font:inherit;font-weight:600;",
+    "background:rgba(32,38,52,0.92);color:#e8ecf2}",
+    ".wl-time-toggle:hover{filter:brightness(1.2)}",
+    // Collapsed time player: Terria's timeline under the map is hidden; the map takes its place.
+    "body.wl-time-collapsed .tjs-timeline__timeline{display:none!important}"
   ].join("");
 
   // Positions and sizes of the panels, per panel key, kept between sessions.
@@ -2523,7 +2838,7 @@
   // Small panels opened from the central panel: key, toggle / panel title.
   var DEMOS = [
     ["river", "River"],
-    ["flood", "Flood"],
+    ["flood", "Floods"],
     ["replay", "Data replay"],
     ["live", "Live replay"],
     ["terrain", "Terrain"],
@@ -3048,6 +3363,16 @@
     layerBoxes.river = waterToggle.box;
     categories.river.insertBefore(waterToggle.label, categories.river.firstChild);
 
+    // Secondary rivers and streams (2026-12-02): yellow lines with their names, display only (no water
+    // simulated on them). Right under the water surface; unavailable without its data file.
+    var secondaryRivers = checkbox("water-level-control-layer-secondary-rivers", "Secondary rivers & streams", function (checked) {
+      toggleMapLayer("secondary-rivers", checked);
+    });
+    secondaryRivers.box.checked = mapLayers["secondary-rivers"];
+    layerBoxes["secondary-rivers"] = secondaryRivers.box;
+    ui.secondaryRivers = secondaryRivers.box;
+    categories.river.insertBefore(secondaryRivers.label, waterToggle.label.nextSibling || null);
+
     // The water-fee model's result on the map, next to the model's own panel toggle (River category).
     var feesLayer = checkbox("water-level-control-layer-fees", "Water fees (model result)", function (checked) {
       toggleMapLayer("fees", checked);
@@ -3421,6 +3746,15 @@
       }
       zones.appendChild(zone.label);
     });
+    // Colour of the zones on the map, filled in from the backend's style (showZoneLegend).
+    ui.zoneLegend = element("div", "wl-legend");
+    ui.zoneLegend.id = "water-level-control-zones-legend";
+    var zoneItem = element("span");
+    zoneItem.appendChild(element("span", "wl-swatch"));
+    zoneItem.appendChild(document.createTextNode("flood zone (official hazard map)"));
+    ui.zoneLegend.appendChild(zoneItem);
+    ui.zoneLegend.style.display = "none";
+    zones.appendChild(ui.zoneLegend);
     zones.appendChild(element("div", "wl-note",
       "Official flood hazard maps (HWGK 2021): the area each flood would cover. Shown on top of the map."));
 
@@ -3480,7 +3814,7 @@
     layerBoxes.buildings = buildings.box;
     layers.appendChild(buildings.label);
     var legend = element("div", "wl-legend");
-    [["#d7d2c8", "dry"], ["#ff961e", "touched by water"], ["#dc2828", "fully flooded"]].forEach(function (entry) {
+    [["#d7d2c8", "dry"], ["#ff961e", "touched by water"], ["#dc2828", "footprint fully covered"]].forEach(function (entry) {
       var item = element("span");
       var swatch = element("span", "wl-swatch");
       swatch.style.background = entry[0];
@@ -3505,6 +3839,9 @@
 
     document.addEventListener("pointerup", rememberResized);
     document.addEventListener("mouseup", rememberResized);
+    // Simulation badge, POI legend and time player toggle on the map (both modes).
+    buildOverlays();
+    setInterval(renderOverlays, 500);
     setMode("LIVE");
 
     refreshLive();

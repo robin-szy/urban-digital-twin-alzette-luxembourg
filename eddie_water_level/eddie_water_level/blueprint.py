@@ -38,8 +38,16 @@ REM_VIEW_ITEM_ID = "alzette-rem-view"
 
 # Map layers added to any init file by prefixing its path with layers/<kinds>/ (see
 # terria_water_init_with_layers): rain, the official flood zones (zones-hq10, ...) and the water fees.
-FLOOD_ZONE_STYLES = {"hq10": "#f0a030", "hq100": "#e0523c", "hqextreme": "#8e1b1b"}
+# 2026-12-02 (user request): every flood zone is dark purple (was orange / red), as transparent as
+# before so the orthophoto stays visible, with a darker outline. The only place the colour is set:
+# the init files style the zones with it and /map-layers/status.json gives it to the map's legends.
+FLOOD_ZONE_STYLE = {"fill": "#4b1d6e", "fill-opacity": 0.35, "stroke": "#2a0d40", "stroke-width": 1.5}
+FLOOD_ZONE_STYLES = {name: FLOOD_ZONE_STYLE for name in ("hq10", "hq100", "hqextreme")}
 MAP_LAYER_KINDS = {"rain", "fees"} | {f"zones-{name}" for name in FLOOD_ZONE_STYLES}
+# 2026-12-02 (user request): the secondary rivers and streams (eddie_buildings.secondary_rivers),
+# display only; left out of the init files while their data file is missing.
+SECONDARY_RIVERS_KIND = "secondary-rivers"
+MAP_LAYER_KINDS.add(SECONDARY_RIVERS_KIND)
 # AOI change (Robin, 2026-11-25): the current reach's centerline and area, toggled in the
 # panel's "Area of interest" category (layer kind -> items of (suffix, variant_key, name, style);
 # variant_key None = the area the modules compute over, "tributaries" = the tributaries layer).
@@ -638,7 +646,6 @@ def _water_surface_init(
     for kind in map_layers:
         if kind.startswith("zones-") and kind[len("zones-"):] in FLOOD_ZONE_STYLES:
             scenario_name = kind[len("zones-"):]
-            colour = FLOOD_ZONE_STYLES[scenario_name]
             # AOI change (Robin, 2026-11-25): the zone is cut to the CURRENT reach (see
             # flood_zone_geojson); id and URL name the reach so Terria fetches it again after
             # a reach switch instead of keeping the old reach's zone.
@@ -651,9 +658,20 @@ def _water_surface_init(
                 "url": url_for("eddie_water_level.flood_zone_geojson", scenario=scenario_name, aoi=reach,
                                _external=True),
                 "clampToGround": True,
-                "style": {"fill": colour, "fill-opacity": 0.35, "stroke": colour, "stroke-width": 1.5},
+                "style": dict(FLOOD_ZONE_STYLES[scenario_name]),
             })
             workbench.append(zone_id)
+    if SECONDARY_RIVERS_KIND in map_layers and _secondary_rivers_available():
+        # Cut to the current reach, like the buildings: id and URL name it so a reach switch reloads it.
+        reach = _current_reach_id()
+        rivers_id = f"alzette-secondary-rivers-{reach}"
+        catalog.append({
+            "id": rivers_id,
+            "type": "czml",
+            "name": "Secondary rivers and streams (AGE, data.public.lu)",
+            "url": url_for("eddie_buildings.secondary_rivers_czml", aoi=reach, _external=True),
+        })
+        workbench.append(rivers_id)
     shown_aoi = set()
     for kind, items in AOI_MAP_LAYERS.items():
         if kind not in map_layers:
@@ -714,7 +732,7 @@ def _water_surface_init(
         url_query = {**(czml_query if water and czml_query else {}), "aoi": reach}  # the buildings endpoint ignores "aoi"
         name = "Alzette 3D buildings"
         if czml_query is not None and water:
-            name += " (orange: touched by water, red: fully flooded)"
+            name += " (orange: touched by water, red: footprint fully covered)"
         if "fees" in map_layers:
             # 2026-12-02 (user request): the "Water fees (model result)" tick colours the 3D
             # buildings themselves - green for the cheapest fee, red for the dearest - the way
@@ -986,7 +1004,8 @@ def terria_water_init_with_rem(rest):
 def terria_water_init_with_layers(kinds: str, rest: str) -> ResponseValue:
     """
     Any Terria init file above (also with the other prefixes), with map layers added: rain,
-    zones-hq10 / zones-hq100 / zones-hqextreme (official flood zones) and fees (water-fee model).
+    zones-hq10 / zones-hq100 / zones-hqextreme (official flood zones), fees (water-fee model) and
+    secondary-rivers (secondary rivers and streams, display only).
 
     Example: /terria-water-init/layers/rain,zones-hq100/level/120/140/90.json
     "rain.<n>" is rain with a refresh number: a day replay's rainfall is loaded again under a new id
@@ -1019,7 +1038,20 @@ def map_layers_status() -> ResponseValue:
     return jsonify({"status": "success", **{key: _published(key) for key in GEOSERVER_LAYERS},
                     "fees_version": _fees_version(),
                     # AOI change: the map moves its AOI layers to this reach (water-level-control.js).
-                    "aoi_reach": _current_reach_id()})
+                    "aoi_reach": _current_reach_id(),
+                    # 2026-12-02: whether the secondary rivers' data file is there, and the flood
+                    # zones' style (the map's legends take the colour from here).
+                    "secondary_rivers": _secondary_rivers_available(),
+                    "flood_zone_style": FLOOD_ZONE_STYLE})
+
+
+def _secondary_rivers_available() -> bool:
+    """True when the secondary rivers' data file is there (eddie_buildings installed)."""
+    try:
+        from eddie_buildings import secondary_rivers  # pylint: disable=import-outside-toplevel
+    except ImportError:
+        return False
+    return secondary_rivers.available()
 
 
 def _fees_version() -> str | None:

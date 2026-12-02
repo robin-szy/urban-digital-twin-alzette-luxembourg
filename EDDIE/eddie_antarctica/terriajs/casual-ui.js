@@ -85,11 +85,12 @@
         weekday: "long", day: "numeric", month: "long", year: "numeric", timeZone: "UTC"
       }) + ".";
     }
+    // A flood scenario or a level set by hand is a simulation (water-level-control.js): not live data.
     if (state.scenario) {
-      return "Showing a flood scenario (" + state.scenario.toUpperCase() + ").";
+      return "Showing a flood scenario (" + state.scenario.toUpperCase() + "): a simulation, not live data.";
     }
     if (state.mode === "MANUAL") {
-      return "Showing a water level set by hand.";
+      return "Showing a water level set by hand: a simulation, not live data.";
     }
     if (state.mode === "HISTORICAL") {
       return "Showing a historical day.";
