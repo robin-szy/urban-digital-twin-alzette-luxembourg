@@ -23,16 +23,6 @@
           "type": "composite",
           "members": [
             {
-              "type": "open-street-map",
-              "url": "https://tile.openstreetmap.org/",
-              "fileExtension": "png",
-              "subdomains": [],
-              "maximumLevel": 19,
-              "attribution": "\u00a9 <a href=\"https://www.openstreetmap.org/copyright\">OpenStreetMap</a> contributors",
-              "id": "basemap-geoportail-ortho-fallback",
-              "name": "OpenStreetMap (under the orthophoto)"
-            },
-            {
               "id": "basemap-geoportail-ortho-latest-tiles",
               "name": "Orthophoto Luxembourg (latest)",
               "type": "open-street-map",
@@ -47,6 +37,16 @@
                 "north": 50.1851
               },
               "attribution": "Orthophoto: \u00a9 Administration du cadastre et de la topographie (ACT), <a href=\"https://www.geoportail.lu\">geoportail.lu</a>, CC0"
+            },
+            {
+              "type": "open-street-map",
+              "url": "https://tile.openstreetmap.org/",
+              "fileExtension": "png",
+              "subdomains": [],
+              "maximumLevel": 19,
+              "attribution": "\u00a9 <a href=\"https://www.openstreetmap.org/copyright\">OpenStreetMap</a> contributors",
+              "id": "basemap-geoportail-ortho-fallback",
+              "name": "OpenStreetMap (under the orthophoto)"
             }
           ]
         },
