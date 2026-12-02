@@ -91,16 +91,44 @@ else
   BOLD=""; RED=""; GREEN=""; YELLOW=""; RESET=""
 fi
 
-step() { echo "${BOLD}==> $*${RESET}"; }
-info() { echo "    $*"; }
+# The step and the last progress line shown, named if the script stops unexpectedly.
+CURRENT_STEP="starting"
+LAST_INFO=""
+REPORTED=0
+
+step() { CURRENT_STEP=$*; LAST_INFO=""; echo "${BOLD}==> $*${RESET}"; }
+info() { LAST_INFO=$*; echo "    $*"; }
 warn() { echo "${YELLOW}    Warning: $*${RESET}" >&2; }
 fail() {
+  REPORTED=1
   echo "${RED}${BOLD}Error:${RESET}${RED} $1${RESET}" >&2
   shift
   local line
   for line in "$@"; do echo "  $line" >&2; done
   exit 1
 }
+
+exit_hint() {
+  # What an exit code of a container or tool usually means.
+  case "$1" in
+    137) echo "Exit 137: the process was killed, usually because Docker ran out of memory. Give Docker more memory" \
+           "(Docker Desktop > Settings > Resources; with WSL2 set memory=8GB or more under [wsl2] in" \
+           "%UserProfile%\\.wslconfig, then run 'wsl --shutdown' and restart Docker Desktop)." ;;
+    130|143) echo "Exit $1: interrupted." ;;
+    *) echo "The output above shows what failed." ;;
+  esac
+}
+
+on_exit() {
+  # set -e ends the script at the first failing command without a word: say where it stopped.
+  local status=$?
+  if [[ $status -ne 0 && $REPORTED == 0 ]]; then
+    echo "${RED}${BOLD}Error:${RESET}${RED} the start stopped unexpectedly (exit $status) during: $CURRENT_STEP${RESET}" >&2
+    [[ -z "$LAST_INFO" ]] || echo "  Last step shown: $LAST_INFO" >&2
+    echo "  $(exit_hint "$status")" >&2
+  fi
+}
+trap on_exit EXIT
 
 host_path() {
   # A path as Docker on this host wants it.
@@ -312,23 +340,37 @@ check_data() {
   info "All ${#REQUIRED_DATA[@]} required files present"
 }
 
+download_to() {
+  # Download $1 into the file $2 (a bash path). The output path is given in the host's own form
+  # (C:/... on Windows): with MSYS_NO_PATHCONV, Windows' curl.exe, which may be the curl found first,
+  # cannot open a /c/... path ("curl: (23) ... ERROR on write"). Windows PowerShell's
+  # Invoke-WebRequest is the fallback. True when the file was downloaded.
+  local url=$1 out=$2
+  if command -v curl > /dev/null && curl -fsSL --retry 2 -m 300 -o "$(host_path "$out")" "$url"; then
+    return 0
+  fi
+  if command -v powershell.exe > /dev/null && command -v cygpath > /dev/null; then
+    rm -f "$out"
+    powershell.exe -NoProfile -NonInteractive -Command \
+      "\$ProgressPreference = 'SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -UseBasicParsing -TimeoutSec 300 -Uri '$url' -OutFile '$(cygpath -w "$out")'" > /dev/null 2>&1 &&
+      return 0
+  fi
+  return 1
+}
+
 fetch_secondary_rivers() {
   # The secondary rivers layer's data, downloaded into data/raw/Rivers/ when missing (the only file
   # start.sh adds to data/raw; an existing one is never replaced). Without it the layer is unavailable.
   [[ -s "$SECONDARY_RIVERS" ]] && { info "Secondary rivers: data/raw/Rivers/cours-deau.gpkg present"; return 0; }
-  if ! command -v curl > /dev/null; then
-    warn "curl is missing: cannot download the secondary rivers; the layer stays unavailable (see data/README.md)."
-    return 0
-  fi
   info "Downloading the secondary rivers (data.public.lu, Cours d'eau) into data/raw/Rivers/cours-deau.gpkg"
-  mkdir -p "$(dirname "$SECONDARY_RIVERS")"
   local partial="$SECONDARY_RIVERS.part"
-  if curl -fsSL --retry 2 -m 300 -o "$partial" "$SECONDARY_RIVERS_URL" &&
-     [[ "$(head -c 15 "$partial" 2> /dev/null)" == "SQLite format 3" ]]; then
-    mv "$partial" "$SECONDARY_RIVERS"
+  if mkdir -p "$(dirname "$SECONDARY_RIVERS")" && download_to "$SECONDARY_RIVERS_URL" "$partial" &&
+     [[ "$(head -c 15 "$partial" 2> /dev/null)" == "SQLite format 3" ]] && mv -f "$partial" "$SECONDARY_RIVERS"; then
+    info "Secondary rivers downloaded ($(( $(wc -c < "$SECONDARY_RIVERS") / 1024 / 1024 )) MB)"
   else
     rm -f "$partial"
-    warn "The secondary rivers could not be downloaded; the layer stays unavailable (see data/README.md)."
+    warn "The secondary rivers could not be downloaded; the layer stays unavailable. Download" \
+      "$SECONDARY_RIVERS_URL into $(shown_path "$SECONDARY_RIVERS") by hand (see data/README.md)."
   fi
 }
 
@@ -372,9 +414,15 @@ build_master_dem() {
   local user_args=()
   command -v cygpath > /dev/null || user_args=(--user "$(id -u):$(id -g)")
   mkdir -p "$TERRAIN_DIR"
-  docker run --rm "${user_args[@]}" --entrypoint /venv/bin/python \
+  # PYTHONUNBUFFERED: its progress shows as it runs (it was lost when the container was killed).
+  local status=0
+  docker run --rm "${user_args[@]}" -e PYTHONUNBUFFERED=1 --entrypoint /venv/bin/python \
     -v "$(host_path "$EDDIE_DIR"):/project" -v "$(host_path "$RAW_DIR"):/input:ro" "$BACKEND_IMAGE" \
-    /project/scripts/prepare_dem.py /input/filled_dem.tif --new --no-tiles --record-as data/raw/filled_dem.tif
+    /project/scripts/prepare_dem.py /input/filled_dem.tif --new --no-tiles --record-as data/raw/filled_dem.tif ||
+    status=$?
+  [[ $status == 0 ]] || fail "The master DEM could not be built (scripts/prepare_dem.py in the $BACKEND_IMAGE image, exit $status)." \
+    "$(exit_hint "$status")" "Fix the cause, then run $SELF again."
+  [[ -s "$MASTER_DEM" ]] || fail "The master DEM was not written: $(shown_path "$MASTER_DEM") is missing (output above)."
 }
 
 build_rem() {
@@ -413,7 +461,10 @@ generate() {
   fi
   if [[ $need_tiles == 1 ]]; then
     info "3D terrain tiles: dem_merged.tif -> data/terrain/lidar_egm2008/ (several minutes the first time)"
-    BACKEND_IMAGE="$BACKEND_IMAGE" bash "$EDDIE_DIR/scripts/build_lidar_terrain.sh" --force
+    local status=0
+    BACKEND_IMAGE="$BACKEND_IMAGE" bash "$EDDIE_DIR/scripts/build_lidar_terrain.sh" --force || status=$?
+    [[ $status == 0 ]] || fail "The 3D terrain tiles could not be built (scripts/build_lidar_terrain.sh, exit $status)." \
+      "$(exit_hint "$status")" "Fix the cause, then run $SELF again."
   else
     info "3D terrain tiles up to date"
   fi

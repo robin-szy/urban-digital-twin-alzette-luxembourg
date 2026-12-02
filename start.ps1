@@ -62,5 +62,14 @@ if (-not $bash) {
 $script = (Join-Path $PSScriptRoot "start.sh") -replace '\\', '/'
 # start.sh then words its messages for PowerShell (.\start.ps1, notepad .env, C:\... paths).
 $env:TWIN_LAUNCHER = "start.ps1"
+# Windows PowerShell 5.1 can turn a native command's stderr output (docker, curl and Python write
+# progress there) into a terminating error while $ErrorActionPreference is "Stop", which ended the
+# run without a word. start.sh reports its own errors and exit code.
+$ErrorActionPreference = "Continue"
 & $bash $script @args
-exit $LASTEXITCODE
+$code = $LASTEXITCODE
+if ($null -eq $code) { $code = 1 }
+if ($code -ne 0) {
+    Write-Host "start.ps1: start.sh ended with exit code $code (see the messages above)." -ForegroundColor Red
+}
+exit $code
