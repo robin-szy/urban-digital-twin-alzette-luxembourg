@@ -31,7 +31,7 @@ The tariff follows scenario 1::
 
 The season is charged **once**, on the period's mean level: the gauge stages are
 averaged over the season into one height each, that gives one mean standing volume,
-one 4 % pool and one tariff, shared by footprint. The 15-minute series is the input
+one 7 % pool and one tariff, shared by footprint. The 15-minute series is the input
 of that average, not 8 832 separate bills (V(t) is linear in the stages, so the mean
 of V(t) is the mean-stage volume).
 
@@ -118,7 +118,7 @@ REQUEST_PAUSE_S = 0.2
 GRID_FREQ = "15min"
 
 # Scenario 1 defaults (main.py).
-DEFAULT_PERCENTAGE = 0.04
+DEFAULT_PERCENTAGE = 0.07  # 2026-12-03 (user request): 7 % of the standing volume
 DEFAULT_UNIT_PRICE = 7.0
 
 

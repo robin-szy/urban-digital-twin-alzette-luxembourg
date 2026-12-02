@@ -27,8 +27,11 @@ import pandas as pd
 
 from .seasonal_rain import rain_volume_m3
 
-# Scenario 2 default unit price (main.py).
-DEFAULT_RAINWATER_UNIT_PRICE = 4.5
+# Scenario 2 default unit price. main.py passes 4.5, which on this reach works out at
+# 4.84 EUR/m² of roof a year - about 6x a German stormwater levy (0.4-0.85 EUR/m²) and
+# above the dearest Luxembourg sewage rate (4.0 EUR/m³). 2026-12-03 (user request): 1.5,
+# i.e. about 1.6 EUR/m² of roof a year.
+DEFAULT_RAINWATER_UNIT_PRICE = 1.5
 
 
 def _footprint_m2(buildings, use_geometry_area: bool = False) -> np.ndarray:

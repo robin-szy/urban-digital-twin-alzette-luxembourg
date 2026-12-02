@@ -29,6 +29,8 @@ def buildings_3d_czml():
     hesperange_cm, livange_cm, date, start / end, transition_s): buildings turn orange where
     the water touches their footprint and red where it covers it, following the levels over time.
     scenario  hq10, hq100 or hqextreme: the same colours against that official flood extent.
+    fees      any value: colour the buildings by their water fee instead (green = cheapest, red
+              = dearest, from building_population.water_fees_total_eur). 2026-12-02, user request.
     """
     # pylint: disable=import-outside-toplevel
     from eddie_buildings import buildings_3d
@@ -44,7 +46,11 @@ def buildings_3d_czml():
             levels = {"times": [datetime.now(timezone.utc)], "wse": {}, "keyframe_scenarios": [args["scenario"]]}
         elif any(key in args for key in ("stage_cm", "pfaffenthal_cm", "date", "start")):
             levels = water_levels(args)
-        czml = buildings_3d.build_czml(height_m, levels)
+        fees = None
+        if "fees" in args:  # 2026-12-02 (user request): the water-fee colours, not the flood ones
+            totals = buildings_3d.fee_totals()
+            fees = {"totals": totals, "breaks": buildings_3d.fee_breaks(totals)}
+        czml = buildings_3d.build_czml(height_m, levels, fees)
     except NoWaterData as exc:
         return jsonify({"status": "no_data", "message": str(exc)}), NOT_FOUND
     except ValueError as exc:

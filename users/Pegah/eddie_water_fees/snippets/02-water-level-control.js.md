@@ -2,11 +2,10 @@
 
 `EDDIE/eddie_antarctica/terriajs/water-level-control.js`
 
-Nothing has to be added for the *layer*: the five scenarios write columns on
-`building_population`, and the view `building_population_4326` behind
-`input_layers:building_population_4326` is recreated by the task, so the existing
-**Water fees (model result)** tick under *River* shows the new columns on the same
-buildings. Only the button is missing.
+Nothing has to be added for the *display*: the five scenarios write columns on
+`building_population`, and the existing **Water fees (model result)** tick under *River*
+colours the 3D buildings by their fee (green = cheapest, red = dearest, since 2026-12-02,
+like the flood colours). Only the button is missing.
 
 Paste the block below **immediately after** the existing water-fee panel block, i.e. after
 these two lines (around line 2504 in the file as it is now):
@@ -19,8 +18,8 @@ these two lines (around line 2504 in the file as it is now):
 ```js
     // Scenarios 1-5 of the water-fee model (15-minute gauge readings, seasonal rain,
     // flood-risk levy, water-quality surcharge, consumption), from the eddie_water_fees
-    // plugin. It writes columns on building_population, so the result is drawn by the same
-    // "Water fees (model result)" layer: tick it under River.
+    // plugin. It writes columns on building_population, and the "Water fees (model result)"
+    // tick under River colours the 3D buildings by them.
     var fees15 = section(demos.fees, "All five scenarios (one run)");
     var fees15Table = element("table");
 
@@ -55,13 +54,23 @@ these two lines (around line 2504 in the file as it is now):
       fees15Table.appendChild(tr);
     }
 
-    fees15Heading("Scenario 1 · river water tariff (the season)");
-    var gaugeFrom = fees15Text("water-level-control-fees15-from", "not used: scenario 1 runs the season");
-    settingRow(fees15Table, "Gauges from (UTC)", gaugeFrom, "");
-    var gaugeTo = fees15Text("water-level-control-fees15-to", "not used: scenario 1 runs the season");
-    settingRow(fees15Table, "Gauges to (UTC)", gaugeTo, "");
+    // 2026-12-03 (user request): the year is the only period the panel asks for - one run covers
+    // all four seasons of it for all five scenarios, and the card shows each season and the year.
+    fees15Heading("Year (all five scenarios, four seasons each)");
+    var rainYear = document.createElement("input");
+    rainYear.type = "number";
+    rainYear.min = "1950";
+    rainYear.max = "2100";
+    rainYear.step = "1";
+    rainYear.value = "2024";
+    settingRow(fees15Table, "Year", rainYear, "");
 
-    var fee15Share = rangeSlider("water-level-control-fees15-percentage", 0, 1, 0.01, 0.04, percent, function () {});
+    // 2026-12-03 (user request): the gauge-window fields are gone - each season brings its own
+    // window (winter starts in December of the year before).
+    fees15Heading("Scenario 1 · river water tariff (each season's mean level)");
+
+    // 2026-12-03 (user request): the extra share defaults to 7 %.
+    var fee15Share = rangeSlider("water-level-control-fees15-percentage", 0, 1, 0.01, 0.07, percent, function () {});
     settingRow(fees15Table, "Extra share", fee15Share.input, fee15Share.value);
 
     var fee15Price = document.createElement("input");
@@ -72,38 +81,25 @@ these two lines (around line 2504 in the file as it is now):
     fee15Price.value = "7";
     settingRow(fees15Table, "Tariff", fee15Price, "€/m³");
 
-    fees15Heading("Scenario 2 · seasonal rain on the roofs");
-    var rainSeason = document.createElement("select");
-    ["winter", "spring", "summer", "autumn"].forEach(function (name) {
-      rainSeason.appendChild(element("option", null, name));
-    });
-    rainSeason.value = "summer";
-    settingRow(fees15Table, "Rain season", rainSeason, "");
-
-    var rainYear = document.createElement("input");
-    rainYear.type = "number";
-    rainYear.min = "1950";
-    rainYear.max = "2100";
-    rainYear.step = "1";
-    rainYear.value = "2024";
-    settingRow(fees15Table, "Season year", rainYear, "");
-
+    fees15Heading("Scenario 2 · rain on the roofs");
     var rainPrice = document.createElement("input");
     rainPrice.type = "number";
     rainPrice.min = "0";
     rainPrice.max = "1000";
     rainPrice.step = "0.5";
-    rainPrice.value = "4.5";
+    // 2026-12-03 (user request): 1.5 €/m³ instead of 4.5.
+    rainPrice.value = "1.5";
     settingRow(fees15Table, "Rain fee", rainPrice, "€/m³");
 
     fees15Heading("Scenario 3 · flood-risk proximity levy");
     var floodDistance = fees15Number("water-level-control-fees15-distance", 50, 0, 10000, 1);
     settingRow(fees15Table, "Flood zone", floodDistance, "m");
     var floodFee = fees15Number("water-level-control-fees15-flood-fee", 150, 0, 1000000, 5);
-    settingRow(fees15Table, "Flood levy", floodFee, "€");
+    settingRow(fees15Table, "Flood levy", floodFee, "€ per year");
 
     fees15Heading("Scenario 4 · water-quality surcharge");
-    var qualityPrice = fees15Number("water-level-control-fees15-quality-price", 0.5, 0, 1000, 0.05);
+    // 2026-12-03 (user request): 2 €/m² instead of 0.5 (the standard band pays 4 €/m²).
+    var qualityPrice = fees15Number("water-level-control-fees15-quality-price", 2, 0, 1000, 0.05);
     settingRow(fees15Table, "Quality fee", qualityPrice, "€/m²");
 
     fees15Heading("Scenario 5 · water consumption");
@@ -154,10 +150,7 @@ these two lines (around line 2504 in the file as it is now):
           m3_per_person: Number(m3Person.value),
           unit_price_per_m3: Number(m3Price.value),
           usable_space_pct: Number(usableSpace.value),
-          gauge_start: gaugeFrom.value || null,
-          gauge_end: gaugeTo.value || null,
-          season: rainSeason.value,
-          season_year: Number(rainYear.value),
+          year: Number(rainYear.value),
           use_normals: rainNormals.box.checked
         })
       })

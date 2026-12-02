@@ -11,12 +11,12 @@ The three water-fee scenarios that ``main.py`` runs after the 15-minute tariff
 
 * **scenario 4, water-quality surcharge** — ``simple_model_fourth_scenario.py``:
 
-      charge = footprint (m²) × pollution multiplier × 0.5 €/m²
+      charge = footprint (m²) × pollution multiplier × 2 €/m²
 
   with 3.0 for an industrial OSM ``type``, 1.0 for a residential building (the
   cadastre's ``building_type``, OSM tag as fallback), 2.0 for anything else
-  (commercial, blank, unclassified). The unit price is 0.5 €/m², not the source
-  model's 2.5: see the note under DEFAULT_QUALITY_UNIT_PRICE.
+  (commercial, blank, unclassified). The unit price is 2 €/m² (2026-12-03, user
+  request; 0.5 before, 2.5 in the source model): see DEFAULT_QUALITY_UNIT_PRICE.
 
 * **scenario 5, water consumption** — ``simple_model_fifth_scenario.py``:
   residential buildings consume 0.16 m³ (160 l) per person, non-residential
@@ -50,10 +50,12 @@ WATERCOURSE_SEARCH_M = 3000.0
 # Scenario 3 defaults (main.py).
 DEFAULT_DISTANCE_THRESHOLD_M = 50.0
 DEFAULT_FLOOD_RISK_BASE_FEE = 150.0
-# Scenario 4 default, per m² of footprint per multiplier unit: the standard (2.0) band
-# pays 1 EUR/m², which is inside the 0.4-2.0 EUR/m² a year of a real stormwater levy.
-# The source model's 2.5 charged 5 EUR/m² and made this scenario dominate the run.
-DEFAULT_QUALITY_UNIT_PRICE = 0.5
+# Scenario 4 default, per m² of footprint per multiplier unit. 2026-12-03 (user request):
+# 2.0 instead of the 0.5 used before, so the standard (2.0) band pays 4 EUR/m² a year -
+# just under the source model's 2.5 (5 EUR/m²) and above the 0.4-2.0 EUR/m² of German
+# stormwater levies. At 0.5 the standard band paid 1 EUR/m² and this scenario was 9.4 %
+# of the year's total; at 2.0 it is the second largest of the five.
+DEFAULT_QUALITY_UNIT_PRICE = 2.0
 # Scenario 5 defaults, in m³ like the other scenarios: main.py's 160 l per person and
 # 0.005 EUR/l are 0.16 m³ and 5 EUR/m³.
 DEFAULT_M3_PER_PERSON = 0.16
@@ -262,6 +264,9 @@ def consumption_table(
     below 1 counts as one person, as in the source model); non-residential buildings
     consume ``footprint × floors × 0.80 × 0.16/3``, the 80 % usable floor space of their
     volume. The volume and the price are in m³ and €/m³, like every other scenario.
+
+    The volume is the season's: the year (2026-12-03, user request) is its four seasons, so
+    the yearly fee of a building is four times this one, and this function needs no clock.
     """
     columns = list(getattr(buildings, "columns", []))
     b_type = (buildings["building_type"] if "building_type" in columns

@@ -37,17 +37,33 @@ BUILDING_COLUMNS = (
     "distance_to_river_m", "flood_risk_fee_eur",
     "pollution_multiplier", "water_quality_charge_eur",
     "water_consumption_m3", "water_consumption_cost_eur",
+    # 2026-12-03 (user request): the fee of each season and of the year, per scenario, and the
+    # two totals of the building.
+    "water_fee_winter_eur", "water_fee_spring_eur", "water_fee_summer_eur", "water_fee_autumn_eur",
+    "water_fee_year_eur",
+    "rainwater_winter_eur", "rainwater_spring_eur", "rainwater_summer_eur", "rainwater_autumn_eur",
+    "rainwater_year_eur",
+    "rain_mm_winter", "rain_mm_spring", "rain_mm_summer", "rain_mm_autumn",
+        "water_consumption_winter_eur", "water_consumption_spring_eur", "water_consumption_summer_eur",
+    "water_consumption_autumn_eur", "water_consumption_year_eur",
+    # Scenarios 3 and 4 apportioned over the seasons by their length in days (2026-12-03).
+    "flood_risk_winter_eur", "flood_risk_spring_eur", "flood_risk_summer_eur", "flood_risk_autumn_eur",
+    "water_quality_winter_eur", "water_quality_spring_eur", "water_quality_summer_eur",
+    "water_quality_autumn_eur", "water_consumption_year_eur",
+    "water_fees_total_winter_eur", "water_fees_total_spring_eur",
+    "water_fees_total_summer_eur", "water_fees_total_autumn_eur", "water_fees_total_eur",
+    "water_fees_year",
     "water_fees_computed_utc",
 )
 
 # Parameters the map may set, with their defaults (tasks.compute_water_fees) and limits.
 PARAMETERS = {
-    "percentage": (0.04, 0.0, 1.0),
+    "percentage": (0.07, 0.0, 1.0),  # 2026-12-03 (user request): the extra share defaults to 7 %
     "unit_price": (7.0, 0.0, 1000.0),
-    "rainwater_unit_price": (4.5, 0.0, 1000.0),
+    "rainwater_unit_price": (1.5, 0.0, 1000.0),  # 2026-12-03 (user request): 1.5, was 4.5
     "distance_threshold": (50.0, 0.0, 10000.0),
     "flood_risk_base_fee": (150.0, 0.0, 1e6),
-    "quality_unit_price": (0.5, 0.0, 1000.0),
+    "quality_unit_price": (2.0, 0.0, 1000.0),  # 2026-12-03 (user request): 2 €/m², was 0.5
     "m3_per_person": (0.16, 0.0, 100.0),
     "unit_price_per_m3": (5.0, 0.0, 1000.0),
     "usable_space_pct": (0.80, 0.0, 1.0),
@@ -60,7 +76,7 @@ def run_water_fees() -> ResponseValue:
     """
     Run the 15-minute gauge tariff and the seasonal-rain fee in the background.
 
-    JSON (all optional): {"percentage": 0.04, "unit_price": 7, "rainwater_unit_price": 4.5,
+    JSON (all optional): {"percentage": 0.07, "year": 2024, "unit_price": 7, "rainwater_unit_price": 1.5,
     "gauge_start": "2026-11-20T14:00", "gauge_end": "2026-11-20T18:00", "readings_json": null,
     "season": "summer", "season_year": 2024, "use_normals": false,
     "reach_id": null, "variant_key": null}.
@@ -86,9 +102,11 @@ def run_water_fees() -> ResponseValue:
     arguments["season"] = season
 
     try:
-        arguments["season_year"] = int(payload.get("season_year", 2024))
+        # 2026-12-03 (user request): the panel asks for the year only; the run covers all four
+        # seasons of it. "year" is the new name, "season_year" still accepted.
+        arguments["season_year"] = int(payload.get("year", payload.get("season_year", 2024)))
     except (TypeError, ValueError):
-        return jsonify({"status": "error", "message": "season_year must be a year."}), BAD_REQUEST
+        return jsonify({"status": "error", "message": "year must be a year."}), BAD_REQUEST
     if not 1950 <= arguments["season_year"] <= 2100:
         return jsonify({"status": "error", "message": "season_year must be between 1950 and 2100."}), BAD_REQUEST
 
@@ -122,14 +140,23 @@ def water_fees_summary() -> ResponseValue:
             return jsonify({"status": "no_data", "message": "The 15-minute tariff and the rain fee have not been run yet."})
         # AOI change: the note column only exists after the first run of the AOI-aware task.
         note_sql = "MAX(tariff_note_15min)" if "tariff_note_15min" in fields else "NULL"
+
+        def total(column: str) -> str:
+            """SUM of a column that a result written before it existed does not have."""
+            return f"COALESCE(SUM({column}), 0)" if column in fields else "NULL"
+
+        # 2026-12-03 (user request): the run covers the whole year, so the summary reports the
+        # year and one total per season of the seasonally varying scenarios.
+        season_sums = ", ".join(total(f"water_fees_total_{name}_eur") + f" AS seasons_{name}_eur"
+                            for name in SEASONS)
         row = conn.execute(sa.text(f"""
             SELECT reach_id, variant_key, COUNT(*) AS buildings,
                    COUNT(*) FILTER (WHERE water_fee_15min_mean_eur > 0) AS fee_buildings,
                    -- AOI change: no COALESCE, so a reach without scenario 1 gives NULL, not 0;
                    -- tariff_note says why (gauge coverage).
                    SUM(water_fee_15min_mean_eur) AS tariff_total_eur,
-                   SUM(water_fee_season_eur) AS tariff_season_eur,
-                   MAX(tariff_total_eur_season) AS tariff_season_pool_eur,
+                   {total('water_fee_year_eur')} AS tariff_season_eur,
+                   MAX({('water_fee_year_eur' if 'water_fee_year_eur' in fields else 'tariff_total_eur_season')}) AS tariff_season_pool_eur,
                    MAX(water_volume_season_m3) AS water_volume_season_m3,
                    {note_sql} AS tariff_note,
                    MAX(tariff_mean_eur_15min) AS tariff_mean_eur,
@@ -141,9 +168,13 @@ def water_fees_summary() -> ResponseValue:
                    MAX(gauge_window_end_utc) AS gauge_window_end_utc,
                    MAX(rain_mm_season) AS rain_mm,
                    MAX(rain_volume_m3) AS rain_volume_m3,
-                   COALESCE(SUM(rainwater_cost_eur), 0) AS rainwater_cost_eur,
+                   {total('rainwater_year_eur') if 'rainwater_year_eur' in fields else 'COALESCE(SUM(rainwater_cost_eur), 0)'} AS rainwater_cost_eur,
                    MAX(rain_season) AS rain_season,
                    MAX(rain_source) AS rain_source,
+                   {total('water_consumption_year_eur')} AS water_consumption_cost_eur,
+                   {total('water_fees_total_eur')} AS year_total_eur,
+                   {('MAX(water_fees_year)' if 'water_fees_year' in fields else 'NULL')} AS year,
+                   {season_sums},
                    MAX({COMPUTED_COLUMN}) AS computed_utc
             FROM "{TABLE}"
             WHERE {COMPUTED_COLUMN} IS NOT NULL
@@ -179,7 +210,8 @@ def _tariff_detail(values: dict) -> str:
     parts = []
     intervals = values.get("tariff_intervals_15min")
     if intervals:
-        parts.append(f"mean of {intervals} 15-minute intervals")
+        # 2026-12-03: the run covers four seasons, so this is their intervals together.
+        parts.append(f"mean level of the four seasons ({intervals} 15-minute intervals)")
     parts.append(f"gauges {stamp(values.get('gauge_window_start_utc'))} to "
                  f"{stamp(values.get('gauge_window_end_utc'))} UTC")
     volume = _number(values.get("water_volume_season_m3"))
@@ -242,6 +274,8 @@ def _consumption_detail(values: dict) -> str:
         parts.append(f"{population:,.1f} people \u00d7 0.16 m\u00b3" if population else "no population: 0 m\u00b3")
     else:
         parts.append("non-residential: usable floor space (footprint \u00d7 floors \u00d7 80 %) \u00d7 0.16/3 m\u00b3")
+    # 2026-12-03 (user request): the model's volume is the season's; the year is four of them.
+    parts.append("per season; the year is its four seasons")
     return "; ".join(parts)
 
 
@@ -313,17 +347,36 @@ def water_fees_building(building_id: str) -> ResponseValue:
                         "message": "The 15-minute tariff and the rain fee have not been run for this building yet."})
 
     # AOI change (Robin, 2026-11-25): a NULL tariff now means "not computed for this reach"
-    # (outside the gauge coverage), so it stays None - the popup shows "–" - instead of
-    # becoming 0.0. The total then leaves it out, and the note says so.
-    # The season charge is what the building owes for the season; a result written before it
-    # existed falls back to the mean interval fee.
-    season_fee = _number(values.get("water_fee_season_eur"))
-    tariff = season_fee if season_fee is not None else _number(values.get("water_fee_15min_mean_eur"))
+    # (outside the gauge coverage), so it stays None - the popup shows "–" - instead of 0.0.
+    # 2026-12-03 (user request): every scenario carries the fee of each season and of the year,
+    # and the card carries the building's season totals and its year total.
+    seasons = ("winter", "spring", "summer", "autumn")
+
+    def seasons_of(prefix: str) -> dict | None:
+        """{season: fee} of one scenario, or None for a run written before the seasons."""
+        by_season = {name: _number(values.get(f"{prefix}{name}_eur")) for name in seasons}
+        return None if all(amount is None for amount in by_season.values()) else by_season
+
+    def year_of(column: str, fallback: str | None = None):
+        amount = _number(values.get(column))
+        return amount if amount is not None else (_number(values.get(fallback)) if fallback else None)
+
+    tariff = year_of("water_fee_year_eur", "water_fee_season_eur")
     tariff_not_computed = tariff is None
-    rain = _number(values.get("rainwater_cost_eur")) or 0.0
-    flood = _number(values.get("flood_risk_fee_eur")) or 0.0
-    quality = _number(values.get("water_quality_charge_eur")) or 0.0
-    consumption = _number(values.get("water_consumption_cost_eur")) or 0.0
+    rain = year_of("rainwater_year_eur", "rainwater_cost_eur") or 0.0
+    # 2026-12-03: scenarios 3 and 4 are apportioned by days, so their year figure is taken from
+    # the four shares when they are there - the card's seasons then add up to the totals below.
+    flood_seasons = seasons_of("flood_risk_")
+    quality_seasons = seasons_of("water_quality_")
+    flood = (round(sum(flood_seasons.values()), 2) if flood_seasons
+             else (_number(values.get("flood_risk_fee_eur")) or 0.0))
+    quality = (round(sum(quality_seasons.values()), 2) if quality_seasons
+               else (_number(values.get("water_quality_charge_eur")) or 0.0))
+    consumption = year_of("water_consumption_year_eur", "water_consumption_cost_eur") or 0.0
+    year_total = year_of("water_fees_total_eur")
+    if year_total is None:
+        year_total = round((tariff or 0.0) + rain + flood + quality + consumption, 2)
+    season_totals = {name: _number(values.get(f"water_fees_total_{name}_eur")) for name in seasons}
     computed = values.get(COMPUTED_COLUMN)
     return jsonify({
         "status": "success",
@@ -336,34 +389,47 @@ def water_fees_building(building_id: str) -> ResponseValue:
             "population": _number(values.get("est_population")),
         },
         "scope": {"reach_id": values.get("reach_id"), "variant_key": values.get("variant_key")},
+        "seasons": list(seasons),
         "scenarios": [
             {
                 "id": "river_tariff",
-                "name": "Scenario 1 \u00b7 river water tariff (season, mean level)",
+                "name": "Scenario 1 \u00b7 river water tariff (mean level)",
                 "cost_eur": tariff,
+                "year_eur": tariff,
+                "by_season": seasons_of("water_fee_"),
                 "volume_m3": (_number(values.get("allocated_water_volume_season_m3"))
-                              if season_fee is not None
+                              if tariff is not None
                               else _number(values.get("allocated_water_volume_15min_m3"))),
                 "detail": _tariff_detail(values),
             },
             {
                 "id": "seasonal_rain",
-                "name": "Scenario 2 \u00b7 seasonal rain on the roofs",
+                "name": "Scenario 2 \u00b7 rain on the roofs",
                 "cost_eur": rain,
+                "year_eur": rain,
+                "by_season": seasons_of("rainwater_"),
                 "volume_m3": _number(values.get("allocated_rainwater_volume_m3")),
                 "detail": _rain_detail(values),
             },
             {
                 "id": "flood_risk",
-                "name": "Scenario 3 \u00b7 flood-risk proximity levy",
+                "name": "Scenario 3 \u00b7 flood-risk proximity levy (a year)",
                 "cost_eur": flood,
+                "year_eur": flood,
+                # A yearly levy in the source module: the seasons are its day share of the year.
+                "by_season": flood_seasons,
+                "apportioned": True,
                 "volume_m3": None,
                 "detail": _flood_risk_detail(values),
             },
             {
                 "id": "water_quality",
-                "name": "Scenario 4 \u00b7 water-quality surcharge",
+                "name": "Scenario 4 \u00b7 water-quality surcharge (a year)",
                 "cost_eur": quality,
+                "year_eur": quality,
+                # A yearly charge on the footprint in the source module: apportioned by days.
+                "by_season": quality_seasons,
+                "apportioned": True,
                 "volume_m3": None,
                 "detail": _quality_detail(values),
             },
@@ -371,21 +437,30 @@ def water_fees_building(building_id: str) -> ResponseValue:
                 "id": "consumption",
                 "name": "Scenario 5 \u00b7 water consumption of the building",
                 "cost_eur": consumption,
+                "year_eur": consumption,
+                "by_season": seasons_of("water_consumption_"),
                 "volume_m3": _number(values.get("water_consumption_m3")),
                 "detail": _consumption_detail(values),
             },
         ],
+        "totals": {
+            # All five scenarios of one season (3 and 4 by their day share of the year), and
+            # the four seasons for the year.
+            "by_season": season_totals,
+            "year_eur": year_total,
+        },
         "period": {
+            "year": values.get("water_fees_year"),
             "season": values.get("rain_season"),
             "start": (values.get("gauge_window_start_utc").isoformat()
                       if hasattr(values.get("gauge_window_start_utc"), "isoformat") else None),
             "end": (values.get("gauge_window_end_utc").isoformat()
                     if hasattr(values.get("gauge_window_end_utc"), "isoformat") else None),
             "river_volume_m3": _number(values.get("water_volume_season_m3")),
-            # The season is charged on the mean level, so this volume is a mean, not a sum.
-            "river_volume_basis": "mean standing volume of the season",
+            # Each season is charged on its own mean level, so this volume is a mean.
+            "river_volume_basis": "mean standing volume of a season",
         },
-        "total_eur": round((tariff or 0.0) + rain + flood + quality + consumption, 2),
+        "total_eur": year_total,
         "computed_utc": computed.isoformat() if hasattr(computed, "isoformat") else computed,
         # AOI change: first case added; the residential note is unchanged.
         "note": ("Total without scenario 1: the river tariff is not computed for this reach."

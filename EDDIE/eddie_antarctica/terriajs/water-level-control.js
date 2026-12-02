@@ -3092,10 +3092,11 @@
     sunSection.appendChild(element("div", "wl-note",
       "Tick Show sun in the Time category to see the filter; it follows the time shown (Luxembourg)."));
 
-    // Water-fee model (eddie_building_population): population per building and the extra water pool
-    // shared among the non-residential buildings by footprint area.
-    // The population model only: the old water-fee pool (water volume × share × unit price) used
-    // to run here too, and its price is replaced by Pegah's scenario 1, so its controls are gone.
+    // Population, the input of the fee model (eddie_building_population): the building_population
+    // rows the five scenarios are written on. Nothing in this panel is a population parameter,
+    // and the population model is already recomputed for every reach by the AOI selector (it is
+    // an AOI follower), so 2026-12-03 (user request) its Run button is gone and this section only
+    // reports what the fee run reads.
     var fees = section(demos.fees, "Population model");
     var feesNote = element("div", "wl-note");
     feesNote.id = "water-level-control-fees-note";
@@ -3113,33 +3114,8 @@
         })
         .catch(function () { feesNote.textContent = "Could not reach the backend."; });
     }
-    fees.appendChild(button("Run model", function () {
-      feesNote.textContent = "Running the model...";
-      fetch(BACKEND_URL + "/building-population/run", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: "{}"
-      })
-        .then(function (response) { return response.json(); })
-        .then(function (data) {
-          if (data.status !== "processing") {
-            feesNote.textContent = data.message || "The model could not be started.";
-            return;
-          }
-          return waitForTask(data.task_id).then(function (task) {
-            if (task.status !== "finished") {
-              feesNote.textContent = "The model failed: " + (task.message || "unknown error");
-              return;
-            }
-            return Promise.all([showFeesSummary(), refreshLayerStatus()]).then(function () {
-              if (mapLayers.fees) {
-                reloadView();
-              }
-            });
-          });
-        })
-        .catch(function () { feesNote.textContent = "Could not reach the backend."; });
-    }));
+    // 2026-12-03 (user request): no Run button here - the population model is not a fee
+    // parameter, and re-running it from this panel would only reset the fee columns.
     fees.appendChild(feesNote);
     fees.appendChild(element("div", "wl-note",
       "Tick Water fees in the River category to show the result on the map. The run takes about a minute."));
@@ -3182,13 +3158,23 @@
       fees15Table.appendChild(tr);
     }
 
-    fees15Heading("Scenario 1 · river water tariff (the season)");
-    var gaugeFrom = fees15Text("water-level-control-fees15-from", "not used: scenario 1 runs the season");
-    settingRow(fees15Table, "Gauges from (UTC)", gaugeFrom, "");
-    var gaugeTo = fees15Text("water-level-control-fees15-to", "not used: scenario 1 runs the season");
-    settingRow(fees15Table, "Gauges to (UTC)", gaugeTo, "");
+    // 2026-12-03 (user request): the year is the only period the panel asks for - one run covers
+    // all four seasons of it for all five scenarios, and the card shows each season and the year.
+    fees15Heading("Year (all five scenarios, four seasons each)");
+    var rainYear = document.createElement("input");
+    rainYear.type = "number";
+    rainYear.min = "1950";
+    rainYear.max = "2100";
+    rainYear.step = "1";
+    rainYear.value = "2024";
+    settingRow(fees15Table, "Year", rainYear, "");
 
-    var fee15Share = rangeSlider("water-level-control-fees15-percentage", 0, 1, 0.01, 0.04, percent, function () {});
+    // 2026-12-03 (user request): the gauge-window fields are gone - each season brings its own
+    // window (winter starts in December of the year before).
+    fees15Heading("Scenario 1 · river water tariff (each season's mean level)");
+
+    // 2026-12-03 (user request): the extra share defaults to 7 %.
+    var fee15Share = rangeSlider("water-level-control-fees15-percentage", 0, 1, 0.01, 0.07, percent, function () {});
     settingRow(fees15Table, "Extra share", fee15Share.input, fee15Share.value);
 
     var fee15Price = document.createElement("input");
@@ -3199,38 +3185,25 @@
     fee15Price.value = "7";
     settingRow(fees15Table, "Tariff", fee15Price, "€/m³");
 
-    fees15Heading("Scenario 2 · seasonal rain on the roofs");
-    var rainSeason = document.createElement("select");
-    ["winter", "spring", "summer", "autumn"].forEach(function (name) {
-      rainSeason.appendChild(element("option", null, name));
-    });
-    rainSeason.value = "summer";
-    settingRow(fees15Table, "Rain season", rainSeason, "");
-
-    var rainYear = document.createElement("input");
-    rainYear.type = "number";
-    rainYear.min = "1950";
-    rainYear.max = "2100";
-    rainYear.step = "1";
-    rainYear.value = "2024";
-    settingRow(fees15Table, "Season year", rainYear, "");
-
+    fees15Heading("Scenario 2 · rain on the roofs");
     var rainPrice = document.createElement("input");
     rainPrice.type = "number";
     rainPrice.min = "0";
     rainPrice.max = "1000";
     rainPrice.step = "0.5";
-    rainPrice.value = "4.5";
+    // 2026-12-03 (user request): 1.5 €/m³ instead of 4.5.
+    rainPrice.value = "1.5";
     settingRow(fees15Table, "Rain fee", rainPrice, "€/m³");
 
     fees15Heading("Scenario 3 · flood-risk proximity levy");
     var floodDistance = fees15Number("water-level-control-fees15-distance", 50, 0, 10000, 1);
     settingRow(fees15Table, "Flood zone", floodDistance, "m");
     var floodFee = fees15Number("water-level-control-fees15-flood-fee", 150, 0, 1000000, 5);
-    settingRow(fees15Table, "Flood levy", floodFee, "€");
+    settingRow(fees15Table, "Flood levy", floodFee, "€ per year");
 
     fees15Heading("Scenario 4 · water-quality surcharge");
-    var qualityPrice = fees15Number("water-level-control-fees15-quality-price", 0.5, 0, 1000, 0.05);
+    // 2026-12-03 (user request): 2 €/m² instead of 0.5 (the standard band pays 4 €/m²).
+    var qualityPrice = fees15Number("water-level-control-fees15-quality-price", 2, 0, 1000, 0.05);
     settingRow(fees15Table, "Quality fee", qualityPrice, "€/m²");
 
     fees15Heading("Scenario 5 · water consumption");
@@ -3264,10 +3237,13 @@
             ? "river tariff " + (data.tariff_note || "not computed")
             : "mean tariff €" + euro.format(data.tariff_mean_eur) + " over " + data.intervals +
               " intervals (" + data.gauge_quality + ")" + (data.tariff_note ? " [" + data.tariff_note + "]" : "");
-          fees15Note.textContent = "Last run: " + euro.format(data.buildings) + " buildings (" +
-            euro.format(data.fee_buildings) + " non-residential); " + tariffText + "; rain " +
-            data.rain_season + " " + data.rain_mm + " mm -> " +
-            euro.format(data.rain_volume_m3) + " m³ on the roofs, €" + euro.format(data.rainwater_cost_eur) + ".";
+          fees15Note.textContent = "Last run" + (data.year ? " (" + data.year + ")" : "") + ": " +
+            euro.format(data.buildings) + " buildings (" + euro.format(data.fee_buildings) +
+            " non-residential); " + tariffText + "; rain " + data.rain_mm + " mm a year -> " +
+            euro.format(data.rain_volume_m3) + " m³ on the roofs, €" +
+            euro.format(data.rainwater_cost_eur) +
+            (data.year_total_eur === null || data.year_total_eur === undefined
+              ? "" : "; year total €" + euro.format(data.year_total_eur)) + ".";
         })
         .catch(function () { fees15Note.textContent = "Could not reach the backend."; });
     }
@@ -3287,10 +3263,7 @@
           m3_per_person: Number(m3Person.value),
           unit_price_per_m3: Number(m3Price.value),
           usable_space_pct: Number(usableSpace.value),
-          gauge_start: gaugeFrom.value || null,
-          gauge_end: gaugeTo.value || null,
-          season: rainSeason.value,
-          season_year: Number(rainYear.value),
+          year: Number(rainYear.value),
           use_normals: rainNormals.box.checked
         })
       })

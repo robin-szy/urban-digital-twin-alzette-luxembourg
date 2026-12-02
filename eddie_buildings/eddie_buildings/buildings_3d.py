@@ -89,6 +89,19 @@ FLOOD_NONE, FLOOD_TOUCHED, FLOOD_FULL = 0, 1, 2
 FLOOD_STATUS_TEXT = {FLOOD_NONE: "none", FLOOD_TOUCHED: "touched", FLOOD_FULL: "fully flooded"}
 FLOOD_STATUS_RGBA = {FLOOD_NONE: BUILDING_RGBA, FLOOD_TOUCHED: TOUCHED_RGBA, FLOOD_FULL: FLOODED_RGBA}
 
+# Water fees (2026-12-02, user request): the buildings coloured the way the flood status colours
+# them, but green = cheapest to red = dearest, on the fee each one owes (eddie_water_fees' five
+# scenarios summed, column building_population.water_fees_total_eur).
+FEE_RGBA = [
+    [26, 152, 80, 255],    # green: cheapest
+    [145, 207, 96, 255],   # light green
+    [254, 224, 139, 255],  # yellow
+    [252, 141, 89, 255],   # orange
+    [215, 48, 39, 255],    # red: dearest
+]
+FEE_NONE_RGBA = BUILDING_RGBA  # a building without a fee keeps the plain building colour
+FEE_CLASS_TEXT = ("cheapest", "cheap", "middle", "expensive", "dearest")
+
 # Spacing in metres of the test points along each footprint edge and inside it (the DEM is 0.5 m).
 FLOOD_SAMPLE_STEP_M = 1.0
 
@@ -576,7 +589,85 @@ def _intervals(times: list, values: list, key: str, convert) -> list | dict:
     return intervals
 
 
-def build_czml(height_m: float = BUILDING_HEIGHT_M, levels: dict | None = None) -> list:
+def fee_totals(reach_key=None) -> dict:
+    """
+    {building id: total water fee in EUR} of the reach's water-fee result.
+
+    2026-12-02 (user request): the fees themselves, for colouring the buildings. Empty when the
+    fee model has not run for the reach (or its column is not in the table yet), so the
+    buildings then keep their plain colour.
+
+    The rows are keyed both ways, because the two ids differ: the table's ``gml_id`` is
+    ``Building2D.ACT_<uuid>``, the CZML packet's ``buildingid`` is ``ACT_<uuid>``.
+    """
+    # pylint: disable=import-outside-toplevel
+    import sqlalchemy as sa
+
+    from eddie.digitaltwin import setup_environment
+
+    reach = reach_key if reach_key is not None else _reach_key()
+    if reach is None:
+        return {}
+    try:
+        with setup_environment.get_database().connect() as conn:
+            rows = conn.execute(
+                sa.text(
+                    "SELECT DISTINCT ON (gml_id) gml_id, water_fees_total_eur "
+                    'FROM "building_population" '
+                    "WHERE reach_id = :reach AND water_fees_total_eur IS NOT NULL "
+                    "ORDER BY gml_id, water_fees_computed_utc DESC NULLS LAST"
+                ),
+                {"reach": reach},
+            ).all()
+    except Exception:  # pylint: disable=broad-except  # no table/column yet, or no database
+        return {}
+    totals: dict = {}
+    for building, total in rows:
+        if total is None:
+            continue
+        key = str(building)
+        totals[key] = float(total)
+        totals.setdefault(key.replace("Building2D.", "", 1), float(total))  # the CZML buildingid
+    return totals
+
+
+def fee_breaks(totals: dict) -> list:
+    """The four quantile breaks (20/40/60/80 %) of the positive fees, green to red."""
+    values = sorted({value for value in totals.values() if value and value > 0})
+    breaks: list = []
+    if not values:
+        return breaks
+    for share in (0.2, 0.4, 0.6, 0.8):
+        value = round(values[min(len(values) - 1, int(round(share * (len(values) - 1))))], 2)
+        if not breaks or value > breaks[-1]:  # ties collapse into the class below
+            breaks.append(value)
+    return breaks
+
+
+def fee_rgba(total, breaks) -> list:
+    """A building's colour: green for the cheapest fee, red for the dearest, plain for none."""
+    if total is None or not breaks:
+        return FEE_NONE_RGBA
+    for index, upper in enumerate(breaks):
+        if total <= upper:
+            return FEE_RGBA[min(index, len(FEE_RGBA) - 1)]
+    return FEE_RGBA[min(len(breaks), len(FEE_RGBA) - 1)]
+
+
+def fee_class_text(total, breaks) -> str:
+    """The class of a building's fee, for the click card and the legend."""
+    if total is None:
+        return "no fee (not computed for this building)"
+    if not breaks:
+        return "fee"
+    for index, upper in enumerate(breaks):
+        if total <= upper:
+            return f"{FEE_CLASS_TEXT[min(index, len(FEE_CLASS_TEXT) - 1)]} (class {index + 1} of {len(breaks) + 1})"
+    return f"dearest (class {len(breaks) + 1} of {len(breaks) + 1})"
+
+
+def build_czml(height_m: float = BUILDING_HEIGHT_M, levels: dict | None = None,
+               fees: dict | None = None) -> list:
     """
     Build the CZML document of the extruded buildings.
 
@@ -588,6 +679,9 @@ def build_czml(height_m: float = BUILDING_HEIGHT_M, levels: dict | None = None) 
         Water levels to colour the buildings by (see keyframe_status). Each building turns orange
         when the water touches its footprint and red when its footprint is fully in the water,
         changing at the keyframe times. Without levels, no building is coloured.
+    fees : dict | None
+        {"totals": fee_totals(), "breaks": fee_breaks(totals)} to colour the buildings by the
+        water fee instead: green for the cheapest, red for the dearest, constant in time.
 
     Returns
     -------
@@ -607,21 +701,33 @@ def build_czml(height_m: float = BUILDING_HEIGHT_M, levels: dict | None = None) 
         "name": "Alzette 3D buildings",
         "version": "1.0",
     }]
-    # Only the colour and flood status change with the water; the rest is built once per height.
+    fee_totals_by_building = (fees or {}).get("totals") or {}
+    fee_class_breaks = (fees or {}).get("breaks") or []
+    # Only the colours and the statuses depend on the water (or on the fees); the rest is built
+    # once per height.
     for index, packet in _static_packets(height_m, reach_key):
         building_status = status[:, index].tolist()
         flood_status = _intervals(times, building_status, "string", FLOOD_STATUS_TEXT.get)
+        properties = {
+            **packet["properties"],
+            # Flood status at the water level shown (changes with the timeline).
+            "flood_status": flood_status["string"] if isinstance(flood_status, dict) else flood_status,
+        }
+        if fees is not None:
+            # Water-fee view (2026-12-02, user request): a static colour per building, green for
+            # the cheapest fee and red for the dearest, on the same material the flood status
+            # uses. A building the fee model does not cover keeps the plain building colour.
+            building_id = str(packet["properties"].get("buildingid") or "")
+            total = fee_totals_by_building.get(building_id)
+            properties["water_fee_eur"] = round(total, 2) if total is not None else None
+            properties["water_fee_class"] = fee_class_text(total, fee_class_breaks)
+            material = {"solidColor": {"color": {"rgba": fee_rgba(total, fee_class_breaks)}}}
+        else:
+            material = {"solidColor": {"color": _intervals(times, building_status, "rgba", FLOOD_STATUS_RGBA.get)}}
         czml.append({
             **packet,
-            # Flood status at the water level shown (changes with the timeline).
-            "properties": {
-                **packet["properties"],
-                "flood_status": flood_status["string"] if isinstance(flood_status, dict) else flood_status,
-            },
-            "polygon": {
-                **packet["polygon"],
-                "material": {"solidColor": {"color": _intervals(times, building_status, "rgba", FLOOD_STATUS_RGBA.get)}},
-            },
+            "properties": properties,
+            "polygon": {**packet["polygon"], "material": material},
         })
     return czml
 

@@ -538,10 +538,11 @@ def _water_surface_init(
     # day's hours only (Terria keeps only the first 10,000 times of a layer). To go back to the
     # old module, restore this file from its backup.
     weather_extent = {"west": 5.5, "south": 49.2, "east": 6.7, "north": 50.3}
-    # 2026-11-30 (Lagloire): the rain is shown for the current AOI section and everything upstream
-    # of it (the rain that can reach the river there), or for the whole basin - chosen in the Rain
-    # panel and kept by eddie_weather. The layers get a filter on the sub-catchments, and the area
-    # in their id and name, so Terria loads them again when the area changes.
+    # 2026-11-30 (Lagloire): the rain is shown for an area kept by eddie_weather; the layers get a
+    # filter, and the area in their id and name, so Terria loads them again when the area changes.
+    # 2026-12-02 (Lagloire): that area is now the current AOI itself (the official watersheds along
+    # the section + 500 m along the river, as the buildings), nothing upstream: each rain layer is
+    # swapped for its version cut to the area ("layers"), filtered on the area's key.
     rain_area = None
     if "rain" in map_layers:
         try:
@@ -553,6 +554,7 @@ def _water_surface_init(
 
     def area_item(item: dict) -> dict:
         if rain_area and rain_area.get("cql"):
+            item["layers"] = (rain_area.get("layers") or {}).get(item["layers"], item["layers"])
             item["id"] = f"{item['id']}-{rain_area['key']}"
             item["name"] = f"{item['name']} – {rain_area['label']}"
             item["parameters"] = {"CQL_FILTER": rain_area["cql"]}
@@ -681,27 +683,10 @@ def _water_surface_init(
                 "style": style,
             })
             workbench.append(layer_id)
-    if "fees" in map_layers and _published("fees"):
-        # AOI change (2026-11-20): the layer shows the CURRENT reach only (a filtered view), so
-        # its content moves along the river when another reach is selected. Terria keeps a WMS
-        # item's extent (read once from GetCapabilities) and its tiles per item id, so with one
-        # fixed id a new reach outside the first one's extent was never requested. Hence:
-        # an id per reach, an explicit extent (Luxembourg), and the reach as a tile-cache key.
-        # The client names the result it wants ("fees.<version>", from /map-layers/status.json),
-        # so a new result gets a new init URL - Terria caches init files by URL.
-        reach = _current_reach_id()
-        version = g.get("fees_version") or reach
-        catalog.append({
-            "id": f"alzette-water-fees-{version}",
-            "type": "wms",
-            "name": "Water fee per building (non-residential model)",
-            "url": f"{_geoserver_url()}/input_layers/wms",
-            "layers": "building_population_4326",
-            "opacity": 0.8,
-            "rectangle": {"west": 5.73, "south": 49.44, "east": 6.53, "north": 50.19},
-            "parameters": {"aoi": version},
-        })
-        workbench.append(f"alzette-water-fees-{version}")
+    # 2026-12-02 (user request): the water-fee result is no longer a separate WMS item. It drew
+    # the same footprints as a flat raster *under* the 3D buildings, so the tick looked like it
+    # did nothing; the tick now colours the buildings themselves (see the buildings item above).
+    # The GeoServer layer and its gradient style stay published for Input Layers and the panel.
 
     query_id = ""
     if czml_query is not None and water:
@@ -730,6 +715,15 @@ def _water_surface_init(
         name = "Alzette 3D buildings"
         if czml_query is not None and water:
             name += " (orange: touched by water, red: fully flooded)"
+        if "fees" in map_layers:
+            # 2026-12-02 (user request): the "Water fees (model result)" tick colours the 3D
+            # buildings themselves - green for the cheapest fee, red for the dearest - the way
+            # the flood status colours them orange/red. A new result gets a new id and URL, so
+            # Terria does not keep the previous colouring.
+            fee_version = g.get("fees_version") or reach
+            url_query["fees"] = fee_version
+            name += " (fees: green = cheapest, red = dearest)"
+            buildings_id = f"{buildings_id}-fees-{fee_version}"
         catalog.append({
             "id": buildings_id,
             "type": "czml",
@@ -1041,9 +1035,19 @@ def _fees_version() -> str | None:
         from eddie.digitaltwin import setup_environment  # pylint: disable=import-outside-toplevel
 
         with setup_environment.get_database().connect() as conn:
+            # 2026-12-02 (user request): the fee columns' timestamp is part of the version too.
+            # It was the population run's `computed_utc` only, so re-running the water-fee
+            # model alone left the version - and with it the item id, hence Terria's WMS tile
+            # cache - unchanged: the map kept the old tiles (and the old colouring) until a
+            # hard reload. The extra column is absent until the fee task has run once.
+            has_fees = conn.execute(sa.text(
+                "SELECT EXISTS (SELECT 1 FROM information_schema.columns "
+                "WHERE table_name = 'building_population' AND column_name = 'water_fees_computed_utc')"
+            )).scalar()
+            extra = ", MAX(water_fees_computed_utc)" if has_fees else ""
             row = conn.execute(sa.text(
-                "SELECT MAX(reach_id), MAX(computed_utc) FROM building_population_4326")).one()
-        return hashlib.md5(f"{row[0]}|{row[1]}".encode()).hexdigest()[:10]
+                f"SELECT MAX(reach_id), MAX(computed_utc){extra} FROM building_population_4326")).one()
+        return hashlib.md5("|".join(str(value) for value in row).encode()).hexdigest()[:10]
     except Exception:  # pylint: disable=broad-except  # not computed yet
         return None
 

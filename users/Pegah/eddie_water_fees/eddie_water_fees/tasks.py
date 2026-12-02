@@ -35,6 +35,7 @@ from .gauge_timeseries import (
     section_areas,
     volume_series,
 )
+from .map_style import apply as apply_fee_map_style
 from .rain_fee import DEFAULT_RAINWATER_UNIT_PRICE, rain_table
 from .scenarios import (
     DEFAULT_DISTANCE_THRESHOLD_M,
@@ -94,6 +95,52 @@ COLUMNS: dict[str, str] = {
     # Scenario 5, water consumption by population.
     "water_consumption_m3": "double precision",
     "water_consumption_cost_eur": "double precision",
+    # Per season and for the year (2026-12-03, user request): one run covers all four seasons
+    # of the chosen year, so the card can show both and the panel only asks for the year.
+    # Scenario 1 uses each season's own gauge window, scenario 2 each season's own rain,
+    # scenario 5 its own number of days (the 160 l per person is a daily figure).
+    "water_fee_winter_eur": "double precision",
+    "water_fee_spring_eur": "double precision",
+    "water_fee_summer_eur": "double precision",
+    "water_fee_autumn_eur": "double precision",
+    "water_fee_year_eur": "double precision",
+    "rainwater_winter_eur": "double precision",
+    "rainwater_spring_eur": "double precision",
+    "rainwater_summer_eur": "double precision",
+    "rainwater_autumn_eur": "double precision",
+    "rainwater_year_eur": "double precision",
+    "rain_mm_winter": "double precision",
+    "rain_mm_spring": "double precision",
+    "rain_mm_summer": "double precision",
+    "rain_mm_autumn": "double precision",
+    "water_consumption_winter_eur": "double precision",
+    "water_consumption_spring_eur": "double precision",
+    "water_consumption_summer_eur": "double precision",
+    "water_consumption_autumn_eur": "double precision",
+    "water_consumption_year_eur": "double precision",
+    # Scenarios 3 and 4 are yearly figures in their source modules (a yearly levy, a yearly
+    # charge per m²), so they have no season of their own: 2026-12-03 (user request) the year
+    # figure is apportioned over the four seasons by their length in days, and these columns
+    # hold the shares (whole cents, largest remainder last, so they add up to the year).
+    "flood_risk_winter_eur": "double precision",
+    "flood_risk_spring_eur": "double precision",
+    "flood_risk_summer_eur": "double precision",
+    "flood_risk_autumn_eur": "double precision",
+    "water_quality_winter_eur": "double precision",
+    "water_quality_spring_eur": "double precision",
+    "water_quality_summer_eur": "double precision",
+    "water_quality_autumn_eur": "double precision",
+    # All five scenarios summed for one season (3 and 4 by their day share) and for the year.
+    "water_fees_total_winter_eur": "double precision",
+    "water_fees_total_spring_eur": "double precision",
+    "water_fees_total_summer_eur": "double precision",
+    "water_fees_total_autumn_eur": "double precision",
+    # The five scenarios summed on this building for the year (2026-12-02, user request): the
+    # one number the map layer and the 3D buildings are coloured by (map_style.py).
+    "water_fees_total_eur": "double precision",
+    # The year all the figures above belong to (2026-12-03, user request: the panel asks for
+    # the year only), so the card can say it without parsing a date.
+    "water_fees_year": "integer",
 }
 # Stamped by the UPDATE itself, not carried by the staging table.
 COMPUTED_COLUMN = "water_fees_computed_utc"
@@ -233,7 +280,7 @@ def recreate_view(conn: sa.Connection, variant_key: str) -> None:
     map drew building_population of every reach ever computed at once (e.g. km 35-50
     buildings while km 43-46 was selected). The view write_derived creates shows only the
     CURRENT reach; this keeps that filter, using the same helper. variant_key is the
-    scope just written (corridor_500 for building_population).
+    scope just written (the building_population binding, watersheds since 2026-12-02).
     """
     # pylint: disable=import-outside-toplevel
     from eddie_base_data.publish import current_scope_filter
@@ -298,7 +345,7 @@ def season_rain(season: str, season_year: int, use_normals: bool) -> tuple[float
 
 @app.task(name="eddie_water_fees.tasks.compute_water_fees")
 def compute_water_fees(
-    percentage: float = 0.04,
+    percentage: float = 0.07,  # 2026-12-03 (user request): the extra share defaults to 7 %
     unit_price: float = 7.0,
     gauge_start: str | None = None,
     gauge_end: str | None = None,
@@ -346,9 +393,15 @@ def compute_water_fees(
     if tariff_note:
         print(f" -> Scenario 1: {tariff_note}")
 
-    # Scenario 1, unchanged except that it runs on gauge_markers (AOI change), and only when
-    # the reach has a gauge-covered part; otherwise its columns are NULL with the reason.
+    # 2026-12-03 (user request): one run covers the whole year - scenario 1 for each season's
+    # own gauge window, scenario 2 with each season's own rain, scenario 5 the model's volume
+    # (it carries no clock, so the year is four seasons of it). Scenarios 3 (flood levy) and 4
+    # (quality surcharge) are yearly figures: they are apportioned over the seasons by their
+    # length in days. The panel therefore only asks for the year.
+    year = int(season_year)
     areas, series = {}, None
+    season_fees: dict[str, pd.Series] = {}
+    season_report: dict[str, dict] = {}
     if gauge_markers is not None:
         water = load_water_areas(gauge_markers)
         areas = section_areas(gauge_markers, water)
@@ -357,51 +410,184 @@ def compute_water_fees(
             raise ValueError("No mapped river surface in any section; check OSM_GPKG.")
 
         if tariff_period == "season":
-            first_day, last_day = season_dates(season_year, season.strip().lower())
-            start_ts, end_ts = period(str(first_day), f"{last_day} 23:59")
+            windows = {}
+            for name in SEASONS:
+                first_day, last_day = season_dates(year, name)
+                windows[name] = period(str(first_day), f"{last_day} 23:59")
         else:
-            start_ts, end_ts = period(gauge_start, gauge_end)
-        print(f" -> Scenario 1 window: {start_ts} to {end_ts} UTC ({tariff_period})")
-        readings = load_readings(readings_json, start_ts, end_ts)
-        for gauge in GAUGES:
-            print(f" -> {gauge.name} (station {gauge.station_id}): {len(readings.get(gauge.station_id, []))} readings")
-        series = volume_series(readings, areas=areas, percentage=percentage, unit_price=unit_price)
-        print(f" -> {len(series)} intervals, quality {series['quality'].value_counts().to_dict()}")
-        fees = fee_table(buildings, series)
+            # An explicit window is not split by season: it is the year's scenario-1 figure.
+            windows = {"window": period(gauge_start, gauge_end)}
+
+        for period_name, (start_ts, end_ts) in windows.items():
+            readings = load_readings(readings_json, start_ts, end_ts)
+            # A local readings file holds every timestamp: keep this period's only.
+            readings = {station: frame[(frame["time"] >= start_ts) & (frame["time"] <= end_ts)]
+                        for station, frame in readings.items()}
+            period_series = volume_series(readings, areas=areas, percentage=percentage, unit_price=unit_price)
+            period_table = fee_table(buildings, period_series)
+            period_tariffs = period_series["tariff_eur"].dropna()
+            print(f" -> Scenario 1 {period_name}: {start_ts} to {end_ts} UTC, {len(period_series)} intervals, "
+                  f"mean tariff {period_tariffs.mean():,.2f} EUR, quality "
+                  f"{period_series['quality'].value_counts().to_dict()}")
+            season_fees[period_name] = period_table["water_fee_season_eur"]
+            season_report[period_name] = {
+                "tariff_eur": float(period_table["tariff_total_eur_season"].iloc[0]),
+                "river_volume_m3": float(period_table["water_volume_season_m3"].iloc[0]),
+                "intervals": int(period_table["tariff_intervals_15min"].iloc[0]),
+                "priced_intervals": int(period_tariffs.size),
+                "quality": str(period_table["gauge_quality_15min"].iloc[0]),
+                "mean_tariff_eur": float(period_tariffs.mean()),
+                "min_tariff_eur": float(period_tariffs.min()),
+                "max_tariff_eur": float(period_tariffs.max()),
+                "start": period_series["timestamp"].min(),
+                "end": period_series["timestamp"].max(),
+            }
+            fees = period_table  # the shares, note and windows of the period computed last
+            series = period_series
+        season_fees["year"] = (sum(season_fees[name] for name in SEASONS)
+                               if tariff_period == "season" else season_fees["window"])
         fees["tariff_note_15min"] = tariff_note  # None when fully covered, else the "partial: ..." note
     else:
         fees = not_computed_fee_table(buildings, tariff_note)
+        for name in (*SEASONS, "year"):
+            season_fees[name] = pd.Series(np.nan, index=fees.index)
 
-    rain_mm, rain_source = season_rain(season, season_year, use_normals)
-    rain = rain_table(buildings, rain_mm, unit_price=rainwater_unit_price, season=season.strip().lower(),
-                      source=rain_source)
-    flood = flood_risk_table(buildings, markers=markers, distance_threshold=distance_threshold,
-                             base_fee=flood_risk_base_fee)
-    quality = water_quality_table(buildings, unit_price=quality_unit_price)
+    # Scenario 2: the season's own rain on the roofs; the year is the four seasons together.
+    rain_cost: dict[str, pd.Series] = {}
+    rain_mm_by_season: dict[str, float] = {}
+    rain_source = ""
+    for name in SEASONS:
+        season_mm, season_source = season_rain(name, year, use_normals)
+        rain_mm_by_season[name] = float(season_mm)
+        rain_source = season_source
+        rain_cost[name] = rain_table(buildings, season_mm, unit_price=rainwater_unit_price,
+                                     season=name, source=season_source)["rainwater_cost_eur"]
+    rain_mm = round(sum(rain_mm_by_season.values()), 1)
+    rain = rain_table(buildings, rain_mm, unit_price=rainwater_unit_price,
+                      season=f"year {year}", source=rain_source)
+    rain_cost["year"] = rain["rainwater_cost_eur"]
+
+    # Scenario 5: the model's volume is the season's (it carries no clock), so the year is the
+    # four seasons of it - the one figure the model gives, not multiplied by a 160 l/day guess.
     consumption = consumption_table(buildings, m3_per_person=m3_per_person,
                                     unit_price_per_m3=unit_price_per_m3,
                                     usable_space_pct=usable_space_pct)
-    values = fees.merge(rain, on="building_id", how="inner", validate="one_to_one")
-    for extra in (flood, quality, consumption):
-        values = values.merge(extra, on="building_id", how="inner", validate="one_to_one")
+    consumption_cost: dict[str, pd.Series] = {name: consumption["water_consumption_cost_eur"]
+                                             for name in SEASONS}
+    consumption_m3: dict[str, pd.Series] = {name: consumption["water_consumption_m3"]
+                                           for name in SEASONS}
+    consumption_cost["year"] = consumption["water_consumption_cost_eur"] * len(SEASONS)
+    consumption_m3["year"] = consumption["water_consumption_m3"] * len(SEASONS)
+
+    flood = flood_risk_table(buildings, markers=markers, distance_threshold=distance_threshold,
+                             base_fee=flood_risk_base_fee)
+    quality = water_quality_table(buildings, unit_price=quality_unit_price)
+
+    values = fees.merge(flood, on="building_id", how="inner", validate="one_to_one")
+    values = values.merge(quality, on="building_id", how="inner", validate="one_to_one")
+    values = values.merge(rain, on="building_id", how="inner", validate="one_to_one")
+    for name in SEASONS:
+        values[f"water_fee_{name}_eur"] = season_fees[name].to_numpy()
+        values[f"rainwater_{name}_eur"] = rain_cost[name].to_numpy()
+        values[f"rain_mm_{name}"] = rain_mm_by_season[name]
+        values[f"water_consumption_{name}_eur"] = consumption_cost[name].to_numpy()
+    # Scenarios 3 and 4: yearly figures apportioned over the seasons by their length in days
+    # (2026-12-03, user request: the card shows a fee per season for all five). Whole cents,
+    # floor for winter/spring/summer and the remainder for autumn, so the shares add up to the
+    # year figure exactly.
+    season_names = tuple(SEASONS)  # SEASONS is seasonal_rain's dict, so its keys, ordered
+    season_days = {}
+    for name in season_names:
+        first_day, last_day = season_dates(year, name)
+        season_days[name] = (last_day - first_day).days + 1
+    year_days = sum(season_days.values())
+
+    def apportion(amount: pd.Series) -> dict[str, pd.Series]:
+        cents = amount.fillna(0.0).mul(100).round().astype("int64")
+        shares, left = {}, None
+        for name in season_names[:-1]:
+            shares[name] = cents * season_days[name] // year_days
+            left = cents - shares[name] if left is None else left - shares[name]
+        shares[season_names[-1]] = left if left is not None else cents
+        return {name: shares[name] / 100.0 for name in season_names}
+
+    flood_by_season = apportion(values["flood_risk_fee_eur"])
+    quality_by_season = apportion(values["water_quality_charge_eur"])
+    for name in SEASONS:
+        values[f"flood_risk_{name}_eur"] = flood_by_season[name].to_numpy()
+        values[f"water_quality_{name}_eur"] = quality_by_season[name].to_numpy()
+
+    values["water_fees_year"] = year
+    values["water_fee_year_eur"] = season_fees["year"].to_numpy()
+    values["rainwater_year_eur"] = rain_cost["year"].to_numpy()
+    values["water_consumption_year_eur"] = consumption_cost["year"].to_numpy()
     if len(values) != len(buildings):
         raise RuntimeError(f"Matched {len(values)} of {len(buildings)} buildings; refusing to write a partial result.")
+
+    # The old column names keep their old meaning where another module reads them, now for the
+    # year: the card and the map read the per-season columns above.
+    values["water_fee_season_eur"] = values["water_fee_year_eur"]
+    values["rainwater_cost_eur"] = values["rainwater_year_eur"]
+    values["water_consumption_cost_eur"] = values["water_consumption_year_eur"]
+    values["water_consumption_m3"] = consumption_m3["year"].to_numpy()
+    season_fee_columns = [f"water_fee_{name}_eur" for name in SEASONS]
+    values["water_fee_15min_mean_eur"] = values[season_fee_columns].mean(axis=1)
+    values["water_fee_15min_min_eur"] = values[season_fee_columns].min(axis=1)
+    values["water_fee_15min_max_eur"] = values[season_fee_columns].max(axis=1)
+    if season_report:
+        reports = list(season_report.values())
+        qualities = [report["quality"] for report in reports]
+        values["gauge_quality_15min"] = next(
+            (label for label in ("missing", "carried", "interpolated") if label in qualities),
+            "observed")
+        values["water_volume_season_m3"] = sum(report["river_volume_m3"] for report in reports) / len(reports)
+        values["tariff_total_eur_season"] = sum(report["tariff_eur"] for report in reports)
+        values["tariff_mean_eur_15min"] = sum(report["mean_tariff_eur"] for report in reports) / len(reports)
+        values["tariff_intervals_15min"] = sum(report["intervals"] for report in reports)
+        values["gauge_window_start_utc"] = min(report["start"] for report in reports)
+        values["gauge_window_end_utc"] = max(report["end"] for report in reports)
+
+    # Totals: all five scenarios for each season (3 and 4 by their day share of the year), and
+    # the four seasons for the year - the number the map colours the buildings by.
+    for name in SEASONS:
+        values[f"water_fees_total_{name}_eur"] = (
+            values[f"water_fee_{name}_eur"].fillna(0.0)
+            + values[f"rainwater_{name}_eur"].fillna(0.0)
+            + values[f"water_consumption_{name}_eur"].fillna(0.0)
+            + values[f"flood_risk_{name}_eur"].fillna(0.0)
+            + values[f"water_quality_{name}_eur"].fillna(0.0)).round(2)
+    # Money keeps its cent (2026-12-03): the card adds the four season figures up on screen, so
+    # they have to be whole cents, and the year total is the sum of those rounded figures.
+    for column in [name for name in COLUMNS if name.endswith("_eur")]:
+        if column in values:
+            values[column] = values[column].round(2)
+    values["water_fees_total_eur"] = values[
+        [f"water_fees_total_{name}_eur" for name in SEASONS]].sum(axis=1).round(2)
 
     write_columns(engine, values, id_column, reach, variant)
     layer = publish_view(engine, TABLE)
 
-    # AOI change: series is None when scenario 1 was not computed for this reach; the
+    # Colour the map layer by the fee of each building (2026-12-02, user request). The layer is
+    # a flat WMS raster under the 3D buildings, so it shows nothing unless it has a style of
+    # its own; the run that wrote the values also chooses its class breaks.
+    try:
+        map_style = apply_fee_map_style(engine)
+    except Exception as error:  # pylint: disable=broad-except  # the values are written already
+        map_style = {"status": "error", "detail": str(error)}
+    print(f" -> Map layer style: {map_style}")
+
+    # AOI change: season_report is empty when scenario 1 was not computed for this reach; the
     # scenario-1 numbers in the result are then None (not 0) and the note says why.
-    tariffs = series["tariff_eur"].dropna() if series is not None else pd.Series(dtype="float64")
-    mean_tariff = float(tariffs.mean()) if len(tariffs) else None
     fee_buildings = int((values["water_area_share_15min"] > 0).sum())
-    if mean_tariff is not None:
-        print(f" -> Mean tariff {mean_tariff:,.2f} EUR shared by {fee_buildings} non-residential buildings")
-    if series is not None:
-        print(f" -> Season tariff {values['tariff_total_eur_season'].iloc[0]:,.2f} EUR on the "
-              f"mean level over {values['tariff_intervals_15min'].iloc[0]:.0f} intervals, "
-              f"mean river volume {values['water_volume_season_m3'].iloc[0]:,.0f} m\u00b3")
-    print(f" -> {rain_mm} mm of rain -> {values['rain_volume_m3'].iloc[0]:,.0f} m³, "
+    tariff_year = float(values["tariff_total_eur_season"].iloc[0]) if season_report else None
+    if tariff_year is not None:
+        print(f" -> Scenario 1 year tariff {tariff_year:,.2f} EUR shared by {fee_buildings} "
+              f"non-residential buildings ("
+              + ", ".join(f"{name} {report['tariff_eur']:,.2f}" for name, report in season_report.items())
+              + " EUR per season)")
+    print(f" -> {rain_mm} mm of rain in {year} ("
+          + ", ".join(f"{name} {mm:g}" for name, mm in rain_mm_by_season.items())
+          + f" mm) -> {values['rain_volume_m3'].iloc[0]:,.0f} m³, "
           f"{values['rainwater_cost_eur'].sum():,.2f} EUR at {rainwater_unit_price}/m³")
     in_zone = int((values["flood_risk_fee_eur"] > 0).sum())
     print(f" -> Flood-risk levy: {in_zone} buildings within {distance_threshold:g} m, "
@@ -410,45 +596,71 @@ def compute_water_fees(
     print(f" -> Water-quality surcharge: {values['water_quality_charge_eur'].sum():,.2f} EUR "
           f"at {quality_unit_price}/m² per multiplier unit "
           f"({', '.join(f'{band:g}: {count} buildings' for band, count in bands.items())})")
-    print(f" -> Water consumption: {values['water_consumption_m3'].sum():,.0f} m³, "
-          f"{values['water_consumption_cost_eur'].sum():,.2f} EUR at {unit_price_per_m3}/m\u00b3")
+    print(f" -> Water consumption: {values['water_consumption_m3'].sum():,.0f} m³ a year, "
+          f"{values['water_consumption_cost_eur'].sum():,.2f} EUR at {unit_price_per_m3}/m\u00b3 "
+          f"(" + ", ".join(f"{name} {values[f'water_consumption_{name}_eur'].sum():,.2f}"
+                             for name in SEASONS) + " EUR per season)")
+    print(f" -> Year total, all five scenarios: {values['water_fees_total_eur'].sum():,.2f} EUR")
+    year_totals = {
+        "river_tariff": round(float(values["water_fee_year_eur"].sum()), 2),
+        "seasonal_rain": round(float(values["rainwater_year_eur"].sum()), 2),
+        "flood_risk": round(float(values["flood_risk_fee_eur"].sum()), 2),
+        "water_quality": round(float(values["water_quality_charge_eur"].sum()), 2),
+        "consumption": round(float(values["water_consumption_year_eur"].sum()), 2),
+    }
+    season_totals = {
+        name: round(float(values[f"water_fees_total_{name}_eur"].sum()), 2) for name in SEASONS
+    }
     return {
         "table": TABLE,
         "layer": layer,
         "reach_id": reach,
         "variant_key": variant,
+        "year": year,
+        "season_days": season_days,
+        # Scenarios 3 and 4 have no seasonal term in their sources: their per-season figures are
+        # the year apportioned by days, and the card says so.
+        "apportioned_scenarios": ["flood_risk", "water_quality"],
         "buildings": int(len(values)),
         # AOI change: the reach and what scenario 1 could cover of it.
         "reach_km": [reach_start, reach_end],
         "tariff_note": tariff_note,
-        "intervals": int(len(series)) if series is not None else None,
-        "priced_intervals": int(tariffs.size) if series is not None else None,
-        "gauge_quality": str(fees["gauge_quality_15min"].iloc[0]),
-        "gauge_window_start_utc": str(fees["gauge_window_start_utc"].iloc[0]),
-        "gauge_window_end_utc": str(fees["gauge_window_end_utc"].iloc[0]),
+        # 2026-12-03 (user request): every season of the year, plus the year figures below.
+        "seasons": {name: {key: (str(value) if hasattr(value, "isoformat") else value)
+                           for key, value in report.items()}
+                    for name, report in season_report.items()},
+        "season_totals_eur": season_totals,
+        "year_totals_eur": year_totals,
+        "intervals": int(values["tariff_intervals_15min"].iloc[0]) if season_report else None,
+        "priced_intervals": (sum(report["priced_intervals"] for report in season_report.values())
+                             if season_report else None),
+        "gauge_quality": str(values["gauge_quality_15min"].iloc[0]),
+        "gauge_window_start_utc": str(values["gauge_window_start_utc"].iloc[0]),
+        "gauge_window_end_utc": str(values["gauge_window_end_utc"].iloc[0]),
         "section_areas_m2": {name: round(float(area), 1) for name, area in areas.items()},
         "tariff_period": tariff_period,
-        "tariff_total_eur_season": (round(float(values["tariff_total_eur_season"].iloc[0]), 2)
-                                    if series is not None else None),
+        "tariff_total_eur_year": round(tariff_year, 2) if tariff_year is not None else None,
+        "tariff_total_eur_season": round(tariff_year, 2) if tariff_year is not None else None,
         "water_volume_season_m3": (round(float(values["water_volume_season_m3"].iloc[0]), 1)
-                                   if series is not None else None),
-        "mean_tariff_eur": round(mean_tariff, 2) if mean_tariff is not None else None,
-        "min_tariff_eur": round(float(tariffs.min()), 2) if mean_tariff is not None else None,
-        "max_tariff_eur": round(float(tariffs.max()), 2) if mean_tariff is not None else None,
+                                   if season_report else None),
+        "mean_tariff_eur": (round(sum(report["mean_tariff_eur"] for report in season_report.values())
+                                  / len(season_report), 2) if season_report else None),
+        "min_tariff_eur": (round(min(report["min_tariff_eur"] for report in season_report.values()), 2)
+                           if season_report else None),
+        "max_tariff_eur": (round(max(report["max_tariff_eur"] for report in season_report.values()), 2)
+                           if season_report else None),
         "fee_buildings": fee_buildings,
         "rain_mm": float(rain_mm),
+        "rain_mm_by_season": rain_mm_by_season,
         "rain_source": rain_source,
         "rain_volume_m3": round(float(values["rain_volume_m3"].iloc[0]), 1),
-        "rainwater_cost_eur": round(float(values["rainwater_cost_eur"].sum()), 2),
+        "rainwater_cost_eur": year_totals["seasonal_rain"],
         "flood_risk_buildings": in_zone,
-        "flood_risk_fee_eur": round(float(values["flood_risk_fee_eur"].sum()), 2),
-        "water_quality_charge_eur": round(float(values["water_quality_charge_eur"].sum()), 2),
+        "flood_risk_fee_eur": year_totals["flood_risk"],
+        "water_quality_charge_eur": year_totals["water_quality"],
         "water_consumption_m3": round(float(values["water_consumption_m3"].sum()), 1),
-        "water_consumption_cost_eur": round(float(values["water_consumption_cost_eur"].sum()), 2),
-        "all_scenarios_eur": round(float(
-            values["water_fee_season_eur"].sum() + values["rainwater_cost_eur"].sum()
-            + values["flood_risk_fee_eur"].sum() + values["water_quality_charge_eur"].sum()
-            + values["water_consumption_cost_eur"].sum()), 2),
+        "water_consumption_cost_eur": year_totals["consumption"],
+        "all_scenarios_eur": round(float(values["water_fees_total_eur"].sum()), 2),
         # AOI change: True when scenario 1 is missing or partial, i.e. the total above
         # leaves out (some of) the river tariff. tariff_note says which.
         "all_scenarios_partial": tariff_note is not None,

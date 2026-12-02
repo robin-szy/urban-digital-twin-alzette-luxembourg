@@ -156,6 +156,21 @@
     return tr;
   }
 
+  // The four seasons of the run, as one muted line: "Winter €1.20 · Spring €1.31 · …".
+  function seasonLine(bySeason, apportioned) {
+    if (!bySeason) return null;
+    var names = ["winter", "spring", "summer", "autumn"];
+    var parts = names.filter(function (name) {
+      return bySeason[name] !== undefined;
+    }).map(function (name) {
+      return name.charAt(0).toUpperCase() + name.slice(1) + " " + euro(bySeason[name]);
+    });
+    if (!parts.length) return null;
+    // Scenarios 3 and 4 carry no seasonal term of their own: the API sends the year split by
+    // days, and the line says so rather than passing for a modelled seasonal figure.
+    return (apportioned ? "annual ÷ days: " : "") + parts.join(" · ");
+  }
+
   function render(data) {
     if (!section) return;
     var next = JSON.stringify(data);
@@ -163,23 +178,32 @@
     signature = next;
 
     var scenarios = (data && data.scenarios) || [];
-    var season = data && data.period && data.period.season;
-    section.title.textContent = "Water fee · " + (season ? season + " · " : "") +
+    var year = data && data.period && data.period.year;
+    section.title.textContent = "Water fee · " + (year ? year + " · " : "") +
       (scenarios.length || 5) + " scenarios";
     section.table.textContent = "";
+    // 2026-12-03 (user request): each scenario shows its fee of every season and for the year;
+    // the two totals of the building follow.
     scenarios.forEach(function (scenario) {
-      section.table.appendChild(row(scenario.name, euro(scenario.cost_eur)));
+      section.table.appendChild(row(scenario.name, euro(scenario.year_eur)));
+      var seasons = seasonLine(scenario.by_season, scenario.apportioned);
+      if (seasons) section.table.appendChild(detailRow(seasons));
       if (scenario.detail) section.table.appendChild(detailRow(scenario.detail));
     });
-    section.table.appendChild(row("Total (" + (season ? season + ", " : "") + "all " +
-      scenarios.length + " scenarios)", euro(data.total_eur), { total: true }));
+    var totals = (data && data.totals) || {};
+    section.table.appendChild(row("Total per year (all " + (scenarios.length || 5) +
+      " scenarios)", euro(totals.year_eur), { total: true }));
+    var seasonTotals = seasonLine(totals.by_season);
+    if (seasonTotals) {
+      section.table.appendChild(detailRow("Total per season (all five scenarios): " + seasonTotals));
+    }
 
     var notes = [];
     if (data.scope && data.scope.reach_id) {
       notes.push("Scope " + data.scope.reach_id + " / " + data.scope.variant_key);
     }
     if (data.period && data.period.start && data.period.end) {
-      notes.push("season " + String(data.period.start).slice(0, 10) + " to " +
+      notes.push("gauges " + String(data.period.start).slice(0, 10) + " to " +
         String(data.period.end).slice(0, 10));
     }
     if (data.computed_utc) {
