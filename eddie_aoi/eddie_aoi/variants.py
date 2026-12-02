@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -30,6 +31,8 @@ from shapely.geometry import box
 from eddie_aoi.constants import METRIC_CRS
 from eddie_aoi.errors import PreparationError
 from eddie_aoi.reach import Reach
+
+log = logging.getLogger(__name__)
 
 
 @lru_cache(maxsize=16)
@@ -305,7 +308,74 @@ MODE_FEATURES = "features"
 #: the national extent.
 MODE_CLIP = "clip"
 
-SELECTION_MODES = (MODE_FEATURES, MODE_CLIP)
+#: Take whole features, but only those on the MAIN STEM of the reach's river
+#: (change aoi-alzette-watersheds, 2026-12-02). For a source that is a river
+#: network: every feature names the feature its water flows into next and the
+#: area draining through it. At a confluence the main stem is the branch with
+#: the larger drained area, so a tributary's sub-catchment is never taken, even
+#: where the marker-built centerline grazes it at the tributary's mouth.
+MODE_MAIN_STEM = "main_stem"
+
+SELECTION_MODES = (MODE_FEATURES, MODE_CLIP, MODE_MAIN_STEM)
+
+#: Field names of the national sub-catchment layer (einzugsgebiete.gpkg):
+#: EZGID = this sub-catchment, UEZGID = the one its water flows into,
+#: FLAECHE_r = CUMULATIVE upstream area in km2 (not the polygon's own area).
+NETWORK_ID_FIELD = "EZGID"
+NETWORK_DOWNSTREAM_FIELD = "UEZGID"
+NETWORK_ACCUMULATION_FIELD = "FLAECHE_r"
+
+
+def main_stem_chain(ids, downstream, accumulation, touched) -> list:
+    """The ids of the main-stem features the reach runs through, downstream first.
+
+    ``ids``, ``downstream`` and ``accumulation`` are parallel sequences over the
+    WHOLE network (this feature, the one its water flows into, the area draining
+    through it); ``touched`` are the ids of the features the centerline
+    intersects. The walk starts at the touched feature with the largest
+    accumulation (the most downstream piece the reach reaches) and goes
+    upstream, at each step to the feature with the largest accumulation among
+    those flowing into the current one, for as long as that feature is touched.
+    A touched feature off that chain (a grazed tributary) is never taken.
+    """
+    if not touched:
+        return []
+    accumulation = [float(a) for a in accumulation]
+    by_id = {}
+    for fid, acc in zip(ids, accumulation):
+        by_id[_network_key(fid)] = max(acc, by_id.get(_network_key(fid), float("-inf")))
+    children: dict = {}
+    for fid, down, acc in zip(ids, downstream, accumulation):
+        children.setdefault(_network_key(down), []).append((acc, _network_key(fid)))
+
+    touched_keys = {_network_key(t) for t in touched}
+    current = max(touched_keys, key=lambda k: by_id.get(k, float("-inf")))
+    chain = [current]
+    seen = {current}
+    while True:
+        upstream = children.get(current, [])
+        if not upstream:
+            break
+        _, main = max(upstream)
+        if main not in touched_keys or main in seen:
+            break
+        chain.append(main)
+        seen.add(main)
+        current = main
+    return chain
+
+
+def _network_key(value):
+    """Ids are integers in one column and floats in the other (UEZGID is REAL)."""
+    if value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return value
+    if math.isnan(number):
+        return None
+    return int(number) if number == int(number) else number
 
 
 @dataclass(frozen=True)
@@ -325,12 +395,23 @@ class LookupVariant:
     select_buffer_m: float = 0.0
     mode: str = MODE_FEATURES
     unavailable_reason: str | None = None
+    #: MODE_MAIN_STEM only: the network fields of the source (see main_stem_chain).
+    id_field: str | None = None
+    downstream_field: str | None = None
+    accumulation_field: str | None = None
 
     def __post_init__(self) -> None:
         if self.mode not in SELECTION_MODES:
             raise PreparationError(
                 f"Unknown selection mode {self.mode!r} for variant {self.name!r}. "
                 f"Use one of {list(SELECTION_MODES)}."
+            )
+        if self.mode == MODE_MAIN_STEM and not (
+            self.id_field and self.downstream_field and self.accumulation_field
+        ):
+            raise PreparationError(
+                f"Variant {self.name!r} follows the main stem, so it needs id_field, "
+                f"downstream_field and accumulation_field."
             )
         if self.mode == MODE_CLIP and not self.select_buffer_m:
             raise PreparationError(
@@ -351,6 +432,19 @@ class LookupVariant:
                 f"Source layer for variant {self.name!r} is not present: "
                 f"{self.source_path}",
             )
+        if self.mode == MODE_MAIN_STEM:
+            columns = set(read_source_layer(self.source_path).columns)
+            missing = [
+                f for f in (self.id_field, self.downstream_field, self.accumulation_field)
+                if f not in columns
+            ]
+            if missing:
+                return Availability(
+                    False,
+                    f"Source layer for variant {self.name!r} lacks the river-network "
+                    f"field(s) {missing}, so its main stem cannot be followed: "
+                    f"{self.source_path}",
+                )
         return Availability(True)
 
     def source_sha256(self) -> str | None:
@@ -378,6 +472,7 @@ class LookupVariant:
 
         features = read_source_layer(self.source_path)
         selector = self.selection_geometry(reach)
+        river_band = None
 
         # Explode first: external layers routinely pack many polygons into one
         # row (HQ100 ships as a single row of 3724 parts), and a row boundary
@@ -402,11 +497,42 @@ class LookupVariant:
                     f"Variant {self.name!r} has no area inside the neighbourhood "
                     f"of reach {reach.reach_id}."
                 )
+        elif self.mode == MODE_MAIN_STEM:
+            # The network is the WHOLE layer: upstream neighbours of a touched piece
+            # are looked up there, not only among the touched ones.
+            chain = main_stem_chain(
+                parts[self.id_field].tolist(),
+                parts[self.downstream_field].tolist(),
+                parts[self.accumulation_field].tolist(),
+                set(near[self.id_field]),
+            )
+            keys = parts[self.id_field].map(_network_key)
+            retained = parts[keys.isin(chain)].copy()
+            dropped = sorted(
+                str(k) for k in set(near[self.id_field].map(_network_key)) - set(chain)
+            )
+            if dropped:
+                log.info(
+                    "Variant %r for reach %s: main stem %s; not on it (tributaries): %s",
+                    self.name, reach.reach_id, chain, dropped,
+                )
+            # 2026-12-02 (team decision): plus a band along the river. Where a tributary's
+            # catchment reaches the river (at a confluence, or a tributary running alongside
+            # before joining) the main-stem pieces leave that bank out; the band makes sure
+            # both banks are always in, flat at the reach ends like the corridor.
+            band_m = params.get("river_band_m")
+            if band_m:
+                band_m = require_positive_distance(band_m, f"{self.name} river_band_m")
+                river_band = reach.centerline.buffer(
+                    band_m, cap_style=FLAT_CAP, quad_segs=BUFFER_QUAD_SEGS
+                )
         else:
             retained = near.copy()
 
         retained = _repair_invalid(retained)
         dissolved = dissolve(retained.geometry)
+        if river_band is not None:
+            dissolved = shapely.union(dissolved, river_band)
 
         return frame_for(
             dissolved,
@@ -538,6 +664,7 @@ def default_registry(
     hq100_path: Path | None = None,
     watersheds_path: Path | None = None,
     hq_extreme_path: Path | None = None,
+    watersheds_gauged_path: Path | None = None,
 ) -> VariantRegistry:
     """Every variant, with the lookup sources taken from configuration."""
     registry = VariantRegistry()
@@ -545,16 +672,36 @@ def default_registry(
     registry.register(BboxVariant())
     registry.register(BufferVariant())
 
+    # 2026-12-02 (change aoi-alzette-watersheds): the river's OWN sub-catchments
+    # along the reach, from the national layer einzugsgebiete.gpkg. Each is taken
+    # whole (a reach ending inside one keeps it), tributaries' never.
     registry.register(
         LookupVariant(
             name="watersheds",
             source_path=watersheds_path,
+            mode=MODE_MAIN_STEM,
+            id_field=NETWORK_ID_FIELD,
+            downstream_field=NETWORK_DOWNSTREAM_FIELD,
+            accumulation_field=NETWORK_ACCUMULATION_FIELD,
+            unavailable_reason=(
+                "The watershed layer has not been supplied yet; it comes from "
+                "outside this module."
+            ),
+        )
+    )
+    # Lagloire's gauge-to-gauge sections (eddie_weather/aoi_watersheds.gpkg), which
+    # "watersheds" was until 2026-12-02. Whole sections, each with every tributary up
+    # to its source: right for rain (all water reaching a gauge), too big for buildings.
+    registry.register(
+        LookupVariant(
+            name="watersheds_gauged",
+            source_path=watersheds_gauged_path,
             # A watershed is a meaningful unit: take it entire, not sliced at
             # an arbitrary band around the river.
             mode=MODE_FEATURES,
             unavailable_reason=(
-                "The watershed layer has not been supplied yet; it comes from "
-                "outside this module."
+                "The gauge-section watershed layer (eddie_weather) has not been "
+                "supplied; set AOI_WATERSHEDS_GAUGED_PATH."
             ),
         )
     )
@@ -582,9 +729,10 @@ def default_registry(
         )
     )
 
-    # Declared substitutions. Only watersheds has one: hq100 and hq_extreme
+    # Declared substitutions. Only the watersheds have one: hq100 and hq_extreme
     # have no defensible stand-in, so they fail rather than quietly become
     # some other area.
     registry.set_fallback("watersheds", "buffer", d=WATERSHED_FALLBACK_BUFFER_M)
+    registry.set_fallback("watersheds_gauged", "buffer", d=WATERSHED_FALLBACK_BUFFER_M)
 
     return registry

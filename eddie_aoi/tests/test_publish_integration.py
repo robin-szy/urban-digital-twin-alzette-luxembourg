@@ -37,7 +37,7 @@ def populated(conn, reach):
         ("corridor", {"half_width_m": 300.0}),
         ("buffer", {"d": 1000.0}),
         ("bbox", {"margin_m": 300.0}),
-        ("watersheds", {}),
+        ("watersheds", {"river_band_m": 500.0}),
     ]:
         get_or_build_variant(conn, reach, registry, name, **params)
     return reach
@@ -140,8 +140,8 @@ def test_fragment_shape(conn, populated):
 
     assert group["type"] == "group"
     assert "Testbach" in group["name"] and "35.0-50.0" in group["name"]
-    # centerline + 4 variants
-    assert len(group["members"]) == 5
+    # centerline + tributaries + 4 variants
+    assert len(group["members"]) == 6
 
 
 def test_every_member_is_a_styled_geojson_item(conn, populated):
@@ -150,15 +150,21 @@ def test_every_member_is_a_styled_geojson_item(conn, populated):
     for member in group["members"]:
         assert member["type"] == "geojson"
         assert member["url"].startswith(f"{BASE}/aoi/reach/{populated.reach_id}/")
-        assert "variant_key=" in member["url"]
+        if member["id"].endswith("-tributaries"):
+            assert member["url"].endswith("/tributaries.geojson")
+        else:
+            assert "variant_key=" in member["url"]
         assert member["style"], f"{member['id']} has no style"
 
 
-def test_corridor_is_shown_by_default(conn, populated):
+def test_the_modules_area_is_shown_by_default(conn, populated):
+    # 2026-12-02: the building-level modules compute over the watersheds (was corridor_500).
     group = catalog_fragment(conn, populated.reach_id, BASE)["catalog"][0]
     shown = [m["id"] for m in group["members"] if m.get("show")]
 
-    assert any("corridor" in i for i in shown)
+    assert any(i.endswith("-watersheds_500") for i in shown)
+    assert any(i.endswith("-tributaries") for i in shown), "tributaries come with the centerline"
+    assert not any("corridor" in i for i in shown)
     assert not any("bbox" in i for i in shown), "a bbox must not be on by default"
 
 
@@ -183,8 +189,10 @@ def test_no_warning_when_nothing_is_degraded(conn, reach, tmp_path):
 
     from eddie_aoi.constants import METRIC_CRS
 
+    # One sub-catchment with the river-network fields the main-stem selection needs.
     gpd.GeoDataFrame(
-        [{"NAME": "ws", "geometry": box(0, -500, 15000, 500)}], crs=METRIC_CRS
+        [{"EZGID": 1, "UEZGID": 99.0, "FLAECHE_r": 10.0, "geometry": box(0, -500, 15000, 500)}],
+        crs=METRIC_CRS,
     ).to_file(tmp_path / "ws.gpkg", driver="GPKG")
     registry = default_registry(watersheds_path=tmp_path / "ws.gpkg")
     get_or_build_variant(conn, reach, registry, "watersheds")
@@ -218,7 +226,8 @@ def test_fragment_lists_default_layers_on_the_workbench(conn, populated):
     assert "workbench" in fragment
     ids = fragment["workbench"]
     assert any("centerline" in i for i in ids)
-    assert any("corridor" in i for i in ids)
+    assert any(i.endswith("-tributaries") for i in ids)
+    assert any(i.endswith("-watersheds_500") for i in ids)
     assert not any("bbox" in i for i in ids)
 
 

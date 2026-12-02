@@ -119,7 +119,7 @@ _GML_HEIGHT = re.compile(rb'<bu-base:value uom="m">([^<]+)</bu-base:value>')
 # every cache below is kept per reach, so each reach is built once and switching back to it
 # is instant. Without the AOI module, everything behaves exactly as before.
 
-AOI_DATASET = "buildings"  # its area is set in eddie_aoi.resolver.BINDINGS (corridor, 500 m)
+AOI_DATASET = "buildings"  # its area is set in eddie_aoi.resolver.BINDINGS (watersheds since 2026-12-02)
 
 
 def _reach_key():
@@ -467,8 +467,11 @@ def _flood_samples_for(reach_key) -> tuple:
     rows, cols = rowcol(grid["transform"], sample_xy.x.to_numpy(), sample_xy.y.to_numpy())
     rows, cols = np.asarray(rows), np.asarray(cols)
     valid = (rows >= 0) & (rows < grid["shape"][0]) & (cols >= 0) & (cols < grid["shape"][1])
-    cell = np.where(valid, rows * grid["shape"][1] + cols, -1)
-    return owner, cell
+    # Integer type also when empty (2026-12-02): a reach outside the DEM (e.g. km 60-67) has no
+    # building with a ground height, so no samples; an empty float array then crashed
+    # level_status ("arrays used as indices must be of integer type").
+    cell = np.where(valid, rows * grid["shape"][1] + cols, -1).astype(np.int64)
+    return owner.astype(np.int64), cell
 
 
 def level_status(key) -> np.ndarray:

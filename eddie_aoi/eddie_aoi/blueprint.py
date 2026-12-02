@@ -455,6 +455,34 @@ def current_status():
                     "computing": any(m["state"] == "computing" for m in modules), "version": version})
 
 
+@blueprint.route("/aoi/reach/<reach_id>/tributaries.geojson", methods=["GET"])
+def reach_tributaries_geojson(reach_id):
+    """The official watercourses whose mouth is on the reach, each in full.
+
+    EPSG:4326, the river itself left out (eddie_aoi.waterways). Drawn in baby blue next to
+    the centerline.
+    """
+    from eddie_aoi.db import get_engine
+    from eddie_aoi.waterways import tributaries_geojson
+
+    with get_engine().connect() as conn:
+        collection = tributaries_geojson(conn, reach_id)
+    if collection is None:
+        return jsonify({"status": "not_found", "reach_id": reach_id}), 404
+    return jsonify(collection)
+
+
+@blueprint.route("/aoi/current/tributaries.geojson", methods=["GET"])
+def current_tributaries_geojson():
+    """The CURRENT reach's tributaries; for layers that must follow the reach."""
+    from eddie_aoi.current import current_reach
+    from eddie_aoi.db import get_engine
+
+    with get_engine().connect() as conn:
+        reach_id = current_reach(conn).reach_id
+    return reach_tributaries_geojson(reach_id)
+
+
 @blueprint.route("/aoi/current/variants.geojson", methods=["GET"])
 def current_variants_geojson():
     """The CURRENT reach's AOI as GeoJSON; same ``?variant_key=`` as the per-reach route.

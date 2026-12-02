@@ -46,8 +46,9 @@
   // Map layers added by the backend with the layers/<kinds>/ prefix (listed in every init file while
   // shown): rain (on by default, as before), the official flood zones, and the water-fee model's result.
   var mapLayers = { rain: true, "zones-hq10": false, "zones-hq100": false, "zones-hqextreme": false, fees: false,
-    // AOI change (2026-11-25): the current reach's centerline and corridor ("Area of interest" category).
-    "aoi-centerline": false, "aoi-corridor": false };
+    // AOI change (2026-11-25): the current reach's centerline and area ("Area of interest" category).
+    // 2026-12-02: the centerline comes with its tributaries (baby blue); the area is the watersheds.
+    "aoi-centerline": false, "aoi-watersheds": false };
   // Refresh number of the day replay's rainfall, raised once its interpolation has been computed.
   var rainVersion = 0;
   // The 3D water surface (and its arrows) shown; hidden without reloading anything.
@@ -821,8 +822,10 @@
   }
 
   // AOI change (Robin, 2026-11-25): the 3D water (live levels and HQ scenarios) is computed over
-  // the whole DEM, but is drawn only inside the CURRENT reach's 500 m corridor - the same area as
-  // the 3D buildings and the module results. aoiClip holds that corridor (lon/lat rings, from
+  // the whole DEM, but is drawn only inside the CURRENT reach's 500 m corridor. Since 2026-12-02
+  // the buildings and module results use the (larger) watersheds; the water keeps this corridor,
+  // which the AOI module still builds for every reach ("water_clip" binding in
+  // eddie_aoi.resolver.BINDINGS). aoiClip holds that corridor (lon/lat rings, from
   // the AOI module); buildLevel keeps only the triangles whose three corners lie inside it, and
   // only the flow arrows inside it. Without a corridor (AOI module absent), nothing is cut.
   var aoiClip = { reach: null, rings: null, bbox: null };
@@ -2688,14 +2691,14 @@
     parent.appendChild(note);
 
     // The current area's layers (they follow every switch).
-    var centerline = checkbox("water-level-control-aoi-centerline", "River centerline", function (checked) {
+    var centerline = checkbox("water-level-control-aoi-centerline", "River centerline and tributaries", function (checked) {
       toggleMapLayer("aoi-centerline", checked);
     });
-    var corridor = checkbox("water-level-control-aoi-corridor", "Area outline (500 m corridor)", function (checked) {
-      toggleMapLayer("aoi-corridor", checked);
+    var watersheds = checkbox("water-level-control-aoi-watersheds", "Area outline (watersheds)", function (checked) {
+      toggleMapLayer("aoi-watersheds", checked);
     });
     parent.appendChild(centerline.label);
-    parent.appendChild(corridor.label);
+    parent.appendChild(watersheds.label);
 
     ui.loadAoiReaches = loadReaches;
     loadReaches();
@@ -3091,27 +3094,9 @@
 
     // Water-fee model (eddie_building_population): population per building and the extra water pool
     // shared among the non-residential buildings by footprint area.
-    var fees = section(demos.fees, "Parameters");
-    var feesTable = element("table");
-    var feeVolume = document.createElement("input");
-    feeVolume.type = "number";
-    feeVolume.id = "water-level-control-fees-volume";
-    feeVolume.min = "0";
-    feeVolume.max = "1000000000";
-    feeVolume.step = "1000";
-    feeVolume.value = "100000";
-    settingRow(feesTable, "Water volume", feeVolume, "m³");
-    var feeShare = rangeSlider("water-level-control-fees-percentage", 0, 1, 0.01, 0.1, percent, function () {});
-    settingRow(feesTable, "Extra share", feeShare.input, feeShare.value);
-    var feePrice = document.createElement("input");
-    feePrice.type = "number";
-    feePrice.id = "water-level-control-fees-price";
-    feePrice.min = "0";
-    feePrice.max = "1000";
-    feePrice.step = "0.5";
-    feePrice.value = "7";
-    settingRow(feesTable, "Unit price", feePrice, "€/m³");
-    fees.appendChild(feesTable);
+    // The population model only: the old water-fee pool (water volume × share × unit price) used
+    // to run here too, and its price is replaced by Pegah's scenario 1, so its controls are gone.
+    var fees = section(demos.fees, "Population model");
     var feesNote = element("div", "wl-note");
     feesNote.id = "water-level-control-fees-note";
     function showFeesSummary() {
@@ -3124,10 +3109,7 @@
           }
           var euro = new Intl.NumberFormat("en-IE", { maximumFractionDigits: 0 });
           feesNote.textContent = "Last result: " + euro.format(data.buildings) + " buildings, about " +
-            euro.format(data.est_population) + " residents; " + euro.format(data.fee_buildings) +
-            " non-residential buildings share " + euro.format(data.allocated_water_volume) + " m³ for €" +
-            euro.format(data.total_cost) + " (pool " + euro.format(data.total_water_volume) + " m³ × " +
-            percent(data.extra_water_pool / data.total_water_volume || 0) + ", €" + data.unit_price + "/m³).";
+            euro.format(data.est_population) + " residents.";
         })
         .catch(function () { feesNote.textContent = "Could not reach the backend."; });
     }
@@ -3136,11 +3118,7 @@
       fetch(BACKEND_URL + "/building-population/run", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          total_water_volume: Number(feeVolume.value),
-          percentage: Number(feeShare.input.value),
-          unit_price: Number(feePrice.value)
-        })
+        body: "{}"
       })
         .then(function (response) { return response.json(); })
         .then(function (data) {
@@ -3252,14 +3230,16 @@
     settingRow(fees15Table, "Flood levy", floodFee, "€");
 
     fees15Heading("Scenario 4 · water-quality surcharge");
-    var qualityPrice = fees15Number("water-level-control-fees15-quality-price", 2.5, 0, 1000, 0.1);
+    var qualityPrice = fees15Number("water-level-control-fees15-quality-price", 0.5, 0, 1000, 0.05);
     settingRow(fees15Table, "Quality fee", qualityPrice, "€/m²");
 
     fees15Heading("Scenario 5 · water consumption");
-    var litersPerson = fees15Number("water-level-control-fees15-liters", 160, 0, 10000, 10);
-    settingRow(fees15Table, "Use per person", litersPerson, "l");
-    var literPrice = fees15Number("water-level-control-fees15-liter-price", 0.005, 0, 100, 0.001);
-    settingRow(fees15Table, "Use fee", literPrice, "€/l");
+    // In m³ and €/m³ like the other scenarios: 0.16 m³ is the source model's 160 l, and
+    // 5 €/m³ is its 0.005 €/l.
+    var m3Person = fees15Number("water-level-control-fees15-liters", 0.16, 0, 100, 0.01);
+    settingRow(fees15Table, "Use per person", m3Person, "m³");
+    var m3Price = fees15Number("water-level-control-fees15-liter-price", 5, 0, 1000, 0.5);
+    settingRow(fees15Table, "Use fee", m3Price, "€/m³");
     var usableSpace = fees15Number("water-level-control-fees15-usable", 0.8, 0, 1, 0.05);
     settingRow(fees15Table, "Usable floor space", usableSpace, "0-1");
 
@@ -3304,8 +3284,8 @@
           distance_threshold: Number(floodDistance.value),
           flood_risk_base_fee: Number(floodFee.value),
           quality_unit_price: Number(qualityPrice.value),
-          liters_per_person: Number(litersPerson.value),
-          unit_price_per_liter: Number(literPrice.value),
+          m3_per_person: Number(m3Person.value),
+          unit_price_per_m3: Number(m3Price.value),
           usable_space_pct: Number(usableSpace.value),
           gauge_start: gaugeFrom.value || null,
           gauge_end: gaugeTo.value || null,

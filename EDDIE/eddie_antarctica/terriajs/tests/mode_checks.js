@@ -218,7 +218,6 @@ function microtasks() {
     "water-level-control-water-amplitude", "water-level-control-water-fps", "water-level-control-poll",
     "water-level-control-replay-speed", "water-level-control-rain-start", "water-level-control-rain-end",
     "water-level-control-sun-twilight", "water-level-control-sun-day", "water-level-control-sun-night",
-    "water-level-control-fees-volume", "water-level-control-fees-percentage", "water-level-control-fees-price",
     "water-level-control-damage", "water-level-control-replay-date"
   ].forEach(function (id) { assert(doc.byId(id), "In-depth control built: " + id); });
   assert(!doc.byId("water-level-control-category-layers"), "no Map layers category any more");

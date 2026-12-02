@@ -221,23 +221,24 @@ def test_changed_source_triggers_a_rebuild(conn, reach, tmp_path):
 
 
 def test_a_degraded_entry_is_rebuilt_once_its_source_appears(conn, reach, tmp_path):
-    # Watersheds unavailable -> degraded substitute gets cached.
+    # Gauge watersheds unavailable -> degraded substitute gets cached (they take whole
+    # features, so a plain layer is a real source; "watersheds" needs network fields).
     degraded_registry = default_registry()
-    degraded = get_or_build_variant(conn, reach, degraded_registry, "watersheds")
+    degraded = get_or_build_variant(conn, reach, degraded_registry, "watersheds_gauged")
 
     assert degraded.degraded is True
     assert degraded.variant == "buffer"
-    assert degraded.requested_variant == "watersheds"
+    assert degraded.requested_variant == "watersheds_gauged"
 
     # The real source arrives. The entry's own hash has not changed, so only
     # the degraded marker can tell us to rebuild.
     path = write_layer(tmp_path / "ws.gpkg", [box(0, -500, 15000, 500)])
-    real_registry = default_registry(watersheds_path=path)
+    real_registry = default_registry(watersheds_gauged_path=path)
 
-    rebuilt = get_or_build_variant(conn, reach, real_registry, "watersheds")
+    rebuilt = get_or_build_variant(conn, reach, real_registry, "watersheds_gauged")
 
     assert rebuilt.degraded is False
-    assert rebuilt.variant == "watersheds"
+    assert rebuilt.variant == "watersheds_gauged"
     assert rebuilt.geometry.area != pytest.approx(degraded.geometry.area)
 
 

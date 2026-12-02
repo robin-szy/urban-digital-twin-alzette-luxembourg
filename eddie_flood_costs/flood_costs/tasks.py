@@ -147,7 +147,8 @@ if importlib.util.find_spec("eddie") is not None:
         fallback = fallback_reach_id().replace("'", "''")
         own_reach = f"reach_id = COALESCE((SELECT reach_id FROM aoi_current WHERE id = 1), '{fallback}')"
         with transactional(engine).begin() as conn:
-            recreate_view(conn, BUILDINGS_TABLE, f"{run} AND ({own_reach} OR {current_area_filter(conn)})")
+            recreate_view(conn, BUILDINGS_TABLE,
+                          f"{run} AND ({own_reach} OR {current_area_filter(conn, 'flood_costs')})")
 
     @app.task(name="eddie_flood_costs.tasks.run_depth_reconstruction")
     def run_depth_reconstruction(run_id: str | None = None) -> dict:

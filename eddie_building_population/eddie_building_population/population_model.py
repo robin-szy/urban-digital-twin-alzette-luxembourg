@@ -3,6 +3,17 @@ import numpy as np
 import geopandas as gpd
 import pandas as pd
 
+def is_housing(building_type):
+    """Residential or unknown type: population belongs there, not in a workplace.
+
+    "non-residential" contains "residential", so the non-residential test comes first. A
+    blank or missing type counts as housing: a missing type is no evidence of a workplace,
+    and dropping those buildings would lose the residents they house.
+    """
+    kind = pd.Series(building_type).fillna("").astype(str).str.strip().str.lower()
+    return ~kind.str.contains("non-residential")
+
+
 def commune_key(name):
     # Commune name without case, accents or punctuation: "Pétange" -> "petange"
     decomposed = unicodedata.normalize("NFKD", str(name))
@@ -94,16 +105,33 @@ def calculate_population_and_heights(raw_buildings, commune_gdf, population_df, 
 
     buildings_joined["geometry"] = buildings.loc[buildings_joined.index, "geometry"]
 
-    # Dasymetric Population Disaggregation by Building Volume
+    # Dasymetric Population Disaggregation by Building Volume, over the housing stock only:
+    # a commune's residents are spread over its residential buildings, never over its
+    # commercial or industrial ones. Non-residential buildings get 0, so the commune's total
+    # stays on the houses that actually hold it.
     commune_totals = (
-        buildings_joined.groupby("lau2")["volume_m3"]
+        buildings_joined[is_housing(buildings_joined["building_type"]).to_numpy()]
+        .groupby("lau2")["volume_m3"]
         .sum()
         .reset_index(name="total_commune_volume_m3")
     )
 
     buildings_joined = buildings_joined.merge(commune_totals, on="lau2", how="left")
-    buildings_joined["vol_weight"] = buildings_joined["volume_m3"] / buildings_joined["total_commune_volume_m3"]
+    housing_volume = pd.to_numeric(buildings_joined["total_commune_volume_m3"],
+                                   errors="coerce").to_numpy(dtype="float64")
+    volume = pd.to_numeric(buildings_joined["volume_m3"], errors="coerce").to_numpy(dtype="float64")
+
+    # A commune with no housing at all has nothing to divide by: its rows stay at 0.
+    weight = np.zeros(len(buildings_joined), dtype="float64")
+    keep = is_housing(buildings_joined["building_type"]).to_numpy() & (housing_volume > 0)
+    weight[keep] = volume[keep] / housing_volume[keep]
+    buildings_joined["vol_weight"] = weight
     buildings_joined["est_population"] = buildings_joined["vol_weight"] * buildings_joined["population"]
+
+    without_housing = sorted(set(buildings_joined["lau2"]) - set(commune_totals["lau2"]))
+    if without_housing:
+        print(f" -> WARNING: no housing in commune(s) {', '.join(without_housing)}: "
+              f"their population is not assigned to any building.")
 
     # Extract Coordinates
     buildings_joined["x_coord_2169"] = buildings_joined.geometry.centroid.x

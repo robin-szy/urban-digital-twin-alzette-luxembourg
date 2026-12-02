@@ -27,6 +27,7 @@ from shapely import wkt as shapely_wkt
 from eddie_aoi.constants import PUBLISH_CRS
 from eddie_aoi.db import aoi_variant_cache
 from eddie_aoi.store import read_cached
+from eddie_aoi.waterways import TRIBUTARY_STYLE
 
 log = logging.getLogger(__name__)
 
@@ -35,8 +36,18 @@ PAYLOAD_WARN_BYTES = 512 * 1024
 
 PUBLISH_SRID = int(PUBLISH_CRS.split(":")[1])
 
-#: The corridor the modules compute over; shown on the map by default.
-MODULE_CORRIDOR_KEY = "corridor_500"
+#: The dataset whose area is the AOI shown on the map by default: the area the
+#: building-level modules compute over (eddie_aoi.resolver.BINDINGS). Its key
+#: comes from the binding, so rebinding needs no edit here (2026-12-02: watersheds,
+#: was corridor_500).
+SHOWN_AREA_DATASET = "buildings"
+
+
+def shown_area_key() -> str:
+    """The variant key of the AOI shown on the map by default."""
+    from eddie_aoi.resolver import binding_for
+
+    return binding_for(SHOWN_AREA_DATASET).key
 
 
 def _feature(geometry_geojson: str, properties: dict) -> dict:
@@ -176,6 +187,7 @@ VARIANT_STYLES = {
     "buffer": {"stroke": "#6a3d9a", "stroke-width": 2, "fill-opacity": 0},
     "bbox": {"stroke": "#999999", "stroke-width": 1, "fill-opacity": 0},
     "watersheds": {"stroke": "#ff7f00", "stroke-width": 2, "fill-opacity": 0},
+    "watersheds_gauged": {"stroke": "#b15928", "stroke-width": 2, "fill-opacity": 0},
     # Actual data clipped to the AOI, so it is filled rather than outlined.
     "hq100": {"stroke": "#1f6fb4", "stroke-width": 1, "fill": "#2b8cbe",
               "fill-opacity": 0.55},
@@ -188,6 +200,8 @@ HUMAN_NAMES = {
     "buffer": "AOI buffer",
     "bbox": "AOI bounding box",
     "watersheds": "AOI watersheds",
+    "watersheds_gauged": "Rain catchments (gauge sections)",
+    "tributaries": "Tributaries",
     "hq100": "HQ100 flood zone, clipped to this AOI",
 }
 
@@ -232,15 +246,27 @@ def catalog_fragment(
             f"?variant_key=centerline",
             "style": VARIANT_STYLES["centerline"],
             "show": True,
-        }
+        },
+        # Shown with the centerline (change aoi-alzette-watersheds): the watercourses
+        # flowing into the river, inside the area of interest, in baby blue.
+        {
+            "id": f"aoi-{reach_id}-tributaries",
+            "type": "geojson",
+            "name": HUMAN_NAMES["tributaries"],
+            "url": f"{base}/aoi/reach/{reach_id}/tributaries.geojson",
+            "style": TRIBUTARY_STYLE,
+            "show": True,
+        },
     ]
 
-    # Exactly one corridor is on by default: the band the modules compute over
-    # (corridor_500, eddie_aoi.resolver.BINDINGS), so the map frames the area the
-    # numbers describe. Reaches built before it existed show their first corridor.
+    # Exactly one area is on by default: the one the building-level modules compute
+    # over (shown_area_key, from eddie_aoi.resolver.BINDINGS), so the map frames the
+    # area the numbers describe. Reaches built before it existed show their first corridor.
+    shown_key = shown_area_key()
+    keys = [row.variant_key for row in rows]
     corridor_keys = [row.variant_key for row in rows if row.requested_variant == "corridor"]
     shown_corridor = (
-        MODULE_CORRIDOR_KEY if MODULE_CORRIDOR_KEY in corridor_keys
+        shown_key if shown_key in keys
         else (corridor_keys[0] if corridor_keys else None)
     )
 
@@ -347,8 +373,14 @@ def catalog_fragment_all(conn: sa.Connection, base_url: str) -> dict:
 
     layers = []
     for member in (fragment or {"catalog": [{"members": []}]})["catalog"][0]["members"]:
-        variant_key = member["url"].rsplit("variant_key=", 1)[-1]
         layer = dict(member)
+        if member["url"].endswith("/tributaries.geojson"):
+            layer["id"] = "aoi-browse-tributaries"
+            layer["url"] = f"{base}/aoi/current/tributaries.geojson"
+            layer["show"] = False
+            layers.append(layer)
+            continue
+        variant_key = member["url"].rsplit("variant_key=", 1)[-1]
         layer["id"] = f"aoi-browse-{variant_key}"
         # The centerline's name carries the km range of one reach; this layer follows
         # whatever is current, so it gets a name without it.

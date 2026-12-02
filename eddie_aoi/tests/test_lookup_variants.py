@@ -9,6 +9,7 @@ from eddie_aoi.errors import PreparationError
 from eddie_aoi.variants import (
     MODE_CLIP,
     MODE_FEATURES,
+    MODE_MAIN_STEM,
     HQ100_SELECT_BUFFER_M,
     WATERSHED_FALLBACK_BUFFER_M,
     LookupVariant,
@@ -227,13 +228,15 @@ def test_a_variant_without_a_fallback_fails_rather_than_substituting(reach):
 
 
 def test_resolution_uses_the_real_source_once_available(tmp_path, reach):
+    # The gauge sections take whole features, so a plain layer is a real source for them
+    # ("watersheds" itself needs the river-network fields: tests/test_main_stem.py).
     path = write_layer(tmp_path / "ws.gpkg", [box(0, -500, 15000, 500)])
-    resolution = default_registry(watersheds_path=path).resolve_variant(
-        "watersheds", reach
+    resolution = default_registry(watersheds_gauged_path=path).resolve_variant(
+        "watersheds_gauged", reach
     )
 
     assert resolution.degraded is False
-    assert resolution.actual == "watersheds"
+    assert resolution.actual == "watersheds_gauged"
 
 
 def test_a_fallback_must_itself_be_registered():
@@ -328,7 +331,8 @@ def test_mode_is_recorded_on_the_result(tmp_path, reach):
 
 def test_registry_declares_the_modes():
     registry = default_registry()
-    assert registry.get("watersheds").mode == MODE_FEATURES
+    assert registry.get("watersheds").mode == MODE_MAIN_STEM
+    assert registry.get("watersheds_gauged").mode == MODE_FEATURES
     assert registry.get("hq100").mode == MODE_CLIP
     assert registry.get("hq_extreme").mode == MODE_CLIP
 

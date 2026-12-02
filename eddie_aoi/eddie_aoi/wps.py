@@ -191,7 +191,7 @@ class BuildAoiReach(Process):
 
     def _handler(self, request, response):
         from eddie_aoi.db import get_engine
-        from eddie_aoi.publish import MODULE_CORRIDOR_KEY, variants_geojson
+        from eddie_aoi.publish import shown_area_key, variants_geojson
         from eddie_aoi.reach import reach_id as make_reach_id
         from eddie_aoi.tasks import build_aoi_reach
 
@@ -243,12 +243,12 @@ class BuildAoiReach(Process):
                 + " - any figure measured over those is measured over the substitute."
             )
 
-        # Only the centerline and the corridor the modules compute over go on the map.
+        # Only the centerline and the area the modules compute over (shown_area_key) go on the map.
         # Terria draws this output with its own default colours, and the full collection
         # includes the 5 km watershed substitute - a large tinted area around everything.
         # Every variant stays in the AOI catalog group, off by default.
         with get_engine().connect() as conn:
-            shown = variants_geojson(conn, reach_id, MODULE_CORRIDOR_KEY, include_centerline=True)
+            shown = variants_geojson(conn, reach_id, shown_area_key(), include_centerline=True)
         response.outputs["aoi"].data_format = GEOJSON_FORMAT
         response.outputs["aoi"].data = json.dumps(shown)
 
@@ -261,9 +261,9 @@ class BuildAoiReach(Process):
         response.outputs["layer"].data = json.dumps(
             {
                 "type": "geojson",
-                "name": f"AOI corridor - {river} km {km_start}-{km_end}",
+                "name": f"AOI {shown_area_key()} - {river} km {km_start}-{km_end}",
                 "url": f"{base}/aoi/reach/{reach_id}/variants.geojson"
-                f"?variant_key=corridor_500",  # the band the modules compute over
+                f"?variant_key={shown_area_key()}",  # the area the modules compute over
                 "style": {"stroke": "#33a02c", "stroke-width": 2, "fill-opacity": 0},  # outline only
                 "description": summary,
             }
@@ -360,6 +360,7 @@ class SelectBuiltReach(Process):
     def _handler(self, request, response):
         from eddie_aoi.db import get_engine
         from eddie_aoi.errors import PreparationError
+        from eddie_aoi.publish import shown_area_key
         from eddie_aoi.store import read_cached
         from eddie_aoi.tasks import select_reach
 
@@ -387,8 +388,8 @@ class SelectBuiltReach(Process):
         response.outputs["layer"].data = json.dumps(
             {
                 "type": "geojson",
-                "name": f"AOI corridor - {cached.river} km {float(cached.km_start):g}-{float(cached.km_end):g}",
-                "url": f"{base}/aoi/reach/{reach_id}/variants.geojson?variant_key=corridor_500",
+                "name": f"AOI {shown_area_key()} - {cached.river} km {float(cached.km_start):g}-{float(cached.km_end):g}",
+                "url": f"{base}/aoi/reach/{reach_id}/variants.geojson?variant_key={shown_area_key()}",
                 "style": {"stroke": "#33a02c", "stroke-width": 2, "fill-opacity": 0},
                 "description": summary,
             }

@@ -1,16 +1,19 @@
 """Write the twin's watersheds as the layer Robin's AOI module reads (EPSG:2169 GeoPackage).
 
-The AOI module takes its "watersheds" area from the file named by ``AOI_WATERSHEDS_PATH``;
+The AOI module takes its "watersheds_gauged" area from the file named by
+``AOI_WATERSHEDS_GAUGED_PATH`` (until 2026-12-02 this was "watersheds" / ``AOI_WATERSHEDS_PATH``,
+which now holds the river's own sub-catchments from the national layer einzugsgebiete.gpkg);
 without it, it uses a 5 km band around the reach and marks the result "degraded". This file
-gives it the real sub-catchments, from the same table the weather module computes with, so the
-AOI and the weather use the same areas.
+gives it the gauge sub-catchments, from the same table the weather module computes with, so the
+AOI and the weather use the same areas. "precipitation" is bound to "watersheds_gauged"
+(eddie_aoi.resolver.BINDINGS); to use the finer river sub-catchments, bind it to "watersheds".
 
 Run inside the worker, then copy the file next to the other source layers:
 
     docker compose exec celery_worker /venv/bin/python -m eddie_weather.export_watersheds /tmp/eddie_weather_watersheds.gpkg
     docker compose cp celery_worker:/tmp/eddie_weather_watersheds.gpkg src/static/geo/eddie_weather_watersheds.gpkg
 
-and set AOI_WATERSHEDS_PATH=/app/src/static/geo/eddie_weather_watersheds.gpkg for the backend
+and set AOI_WATERSHEDS_GAUGED_PATH=/app/src/static/geo/eddie_weather_watersheds.gpkg for the backend
 and the worker (agree it with Robin: it is his module's setting).
 """
 

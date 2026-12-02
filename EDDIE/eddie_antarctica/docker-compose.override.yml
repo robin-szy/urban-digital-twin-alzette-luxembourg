@@ -28,11 +28,16 @@ services:
       - FLOOD_COSTS_LOOKUP_PATH=${FLOOD_COSTS_LOOKUP_PATH:-}
       - FLOOD_COSTS_DETAILS_PATH=${FLOOD_COSTS_DETAILS_PATH:-}
       - DATA_SOURCES_DIR=/app/data_sources
+      # AOI (change aoi-alzette-watersheds, 2026-12-02): "watersheds" = the river's own
+      # sub-catchments from the national layer; Lagloire's gauge sections are "watersheds_gauged".
+      - AOI_WATERSHEDS_PATH=/app/src/static/geo/einzugsgebiete.gpkg
+      # The gauge sections are written by `python -m eddie_weather.export_watersheds`
+      # (eddie_weather README); without the file "watersheds_gauged" keeps its 5 km stand-in.
+      - AOI_WATERSHEDS_GAUGED_PATH=/venv/lib/python3.11/site-packages/eddie_weather/aoi_watersheds.gpkg
+      - AOI_HQ_EXTREME_PATH=/app/data/flood_hazard/HWGK2021_HQext/HWGK2021_HQext.shp
+      # The default (/app/src/static/geo/HWGK2021_HQ100/...) does not exist in the containers.
+      - AOI_HQ100_PATH=/app/data/flood_hazard/HWGK2021_HQ100/HWGK2021_HQ100.shp
       - RIVER_KILOMETRAGE_GPKG=/app/data/river_kilometers/kilometrage-des-cours-deau.gpkg
-      # The AOI's "watersheds" area: the sub-catchments written by
-      # `python -m eddie_weather.export_watersheds` (eddie_weather README); without the file the
-      # AOI keeps its 5 km stand-in.
-      - AOI_WATERSHEDS_PATH=/venv/lib/python3.11/site-packages/eddie_weather/aoi_watersheds.gpkg
       # Must equal the --height-offset given to scripts/prepare_dem.py
       - TERRAIN_HEIGHT_OFFSET=${TERRAIN_HEIGHT_OFFSET:-0}
       # Metres the water drawn from gauge levels is raised (water_surface.py)
@@ -120,8 +125,14 @@ services:
       - ../../data/flood_costs:/app/data/flood_costs
     environment:
       - DATA_SOURCES_DIR=/app/data_sources
+      # AOI (change aoi-alzette-watersheds, 2026-12-02): "watersheds" = the river's own
+      # sub-catchments from the national layer; Lagloire's gauge sections are "watersheds_gauged".
+      - AOI_WATERSHEDS_PATH=/app/src/static/geo/einzugsgebiete.gpkg
+      - AOI_WATERSHEDS_GAUGED_PATH=/venv/lib/python3.11/site-packages/eddie_weather/aoi_watersheds.gpkg
+      - AOI_HQ_EXTREME_PATH=/app/data/flood_hazard/HWGK2021_HQext/HWGK2021_HQext.shp
+      # The default (/app/src/static/geo/HWGK2021_HQ100/...) does not exist in the containers.
+      - AOI_HQ100_PATH=/app/data/flood_hazard/HWGK2021_HQ100/HWGK2021_HQ100.shp
       - RIVER_KILOMETRAGE_GPKG=/app/data/river_kilometers/kilometrage-des-cours-deau.gpkg
-      - AOI_WATERSHEDS_PATH=/venv/lib/python3.11/site-packages/eddie_weather/aoi_watersheds.gpkg
       # eddie_flood_costs (README "Dependencies and configuration")
       - FLOOD_COSTS_PROJECT_ROOT=/app/data/flood_costs
       - FLOOD_COSTS_RUNS_DIR=/app/data/flood_costs/runs

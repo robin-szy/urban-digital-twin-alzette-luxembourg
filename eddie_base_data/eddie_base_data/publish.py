@@ -84,21 +84,23 @@ def current_scope_filter(conn: sa.Connection, variant_key: str) -> str:
     return _current_scope_filter(conn, AoiScope("", variant_key))
 
 
-def current_area_filter(conn: sa.Connection, variant_key: str = "corridor_500") -> str:
-    """A WHERE clause keeping rows whose geometry lies in the current reach's area.
+def current_area_filter(conn: sa.Connection, dataset: str) -> str:
+    """A WHERE clause keeping rows whose geometry lies in the current reach's area of ``dataset``.
 
     For results that were NOT computed per reach (Devika's flood damage of the km 35-50 run,
     task 8.10): instead of matching reach_id, the rows are cut to the current reach's
     variant area (aoi_variant_cache), so a reach switch shows only the buildings inside the
-    new reach. Rows are EPSG:2169, as is the AOI cache.
+    new reach. Rows are EPSG:2169, as is the AOI cache. The area is the one ``dataset`` is
+    bound to in eddie_aoi.resolver.BINDINGS (2026-12-02: was a hardcoded corridor_500).
     """
     # pylint: disable=import-outside-toplevel
     from eddie_aoi.db import create_schema
+    from eddie_aoi.resolver import binding_for
     from eddie_aoi.startup import fallback_reach_id
 
     create_schema(conn)
     fallback = fallback_reach_id().replace("'", "''")
-    variant = variant_key.replace("'", "''")
+    variant = binding_for(dataset).key.replace("'", "''")
     return ("ST_Intersects(geometry, (SELECT v.geometry FROM aoi_variant_cache v "
             f"WHERE v.reach_id = COALESCE((SELECT reach_id FROM aoi_current WHERE id = 1), '{fallback}') "
             f"AND v.variant_key = '{variant}'))")

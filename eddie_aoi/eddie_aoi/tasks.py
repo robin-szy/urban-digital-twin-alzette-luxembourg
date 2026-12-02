@@ -45,7 +45,11 @@ RIVER_LINES_PATH_ENV = "AOI_RIVER_LINES_PATH"
 #: which it reports rather than failing late.
 HQ100_PATH_ENV = "AOI_HQ100_PATH"
 DEFAULT_HQ100_PATH = "/app/src/static/geo/HWGK2021_HQ100/HWGK2021_HQ100.shp"
+#: The national sub-catchments (einzugsgebiete.gpkg) since 2026-12-02; the
+#: "watersheds" variant follows the reach river's main stem through them.
 WATERSHEDS_PATH_ENV = "AOI_WATERSHEDS_PATH"
+#: Lagloire's gauge sections (eddie_weather/aoi_watersheds.gpkg): "watersheds_gauged".
+WATERSHEDS_GAUGED_PATH_ENV = "AOI_WATERSHEDS_GAUGED_PATH"
 HQ_EXTREME_PATH_ENV = "AOI_HQ_EXTREME_PATH"
 
 #: Variants built and persisted whenever a reach is built, so the map has
@@ -59,13 +63,15 @@ HQ_EXTREME_PATH_ENV = "AOI_HQ_EXTREME_PATH"
 #: transferring it is not. If it ever needs to be on by default, move it to a
 #: WMS layer so the rendering happens server-side.
 DISPLAY_VARIANTS = (
-    # The band the modules compute over (building_population, flood_costs - see
-    # eddie_aoi.resolver.BINDINGS), so the map shows the area the numbers describe.
+    # 500 m: the water clip and flood_costs (eddie_aoi.resolver.BINDINGS). The building-level
+    # modules compute over "watersheds" below (2026-12-02), which the map shows by default.
     ("corridor", {"half_width_m": 500.0}),
     ("corridor", {"half_width_m": 300.0}),
     ("buffer", {"d": 1000.0}),
     ("bbox", {"margin_m": 300.0}),
-    ("watersheds", {}),
+    # The building-level modules' area (eddie_aoi.resolver.BINDINGS), shown by default.
+    ("watersheds", {"river_band_m": 500.0}),
+    ("watersheds_gauged", {}),
     ("hq100", {}),
 )
 
@@ -96,6 +102,7 @@ def configured_registry():
     return default_registry(
         hq100_path=_optional_path(HQ100_PATH_ENV, DEFAULT_HQ100_PATH),
         watersheds_path=_optional_path(WATERSHEDS_PATH_ENV),
+        watersheds_gauged_path=_optional_path(WATERSHEDS_GAUGED_PATH_ENV),
         hq_extreme_path=_optional_path(HQ_EXTREME_PATH_ENV),
     )
 

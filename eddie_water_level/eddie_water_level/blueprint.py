@@ -40,13 +40,22 @@ REM_VIEW_ITEM_ID = "alzette-rem-view"
 # terria_water_init_with_layers): rain, the official flood zones (zones-hq10, ...) and the water fees.
 FLOOD_ZONE_STYLES = {"hq10": "#f0a030", "hq100": "#e0523c", "hqextreme": "#8e1b1b"}
 MAP_LAYER_KINDS = {"rain", "fees"} | {f"zones-{name}" for name in FLOOD_ZONE_STYLES}
-# AOI change (Robin, 2026-11-25): the current reach's centerline and 500 m corridor, toggled in
-# the panel's "Area of interest" category (layer kind -> AOI variant_key, name, style).
+# AOI change (Robin, 2026-11-25): the current reach's centerline and area, toggled in the
+# panel's "Area of interest" category (layer kind -> items of (suffix, variant_key, name, style);
+# variant_key None = the area the modules compute over, "tributaries" = the tributaries layer).
+# 2026-12-02 (change aoi-alzette-watersheds): the centerline comes with its tributaries in baby
+# blue, and the area is the watersheds (the river's own sub-catchments) instead of the 500 m
+# corridor. "aoi-corridor" stays as an alias until the Terria image (water-level-control.js) is
+# rebuilt with the "aoi-watersheds" checkbox.
+_AOI_AREA_ITEM = ("area", None, "Area of interest (watersheds)",
+                  {"stroke": "#e8a33d", "stroke-width": 2, "fill": "#e8a33d", "fill-opacity": 0.08})
 AOI_MAP_LAYERS = {
-    "aoi-centerline": ("centerline", "River centerline (area of interest)",
-                       {"stroke": "#0b63ce", "stroke-width": 3}),
-    "aoi-corridor": ("corridor_500", "Area of interest (500 m corridor)",
-                     {"stroke": "#e8a33d", "stroke-width": 2, "fill": "#e8a33d", "fill-opacity": 0.08}),
+    "aoi-centerline": (
+        ("line", "centerline", "River centerline (area of interest)", {"stroke": "#0b63ce", "stroke-width": 3}),
+        ("tributaries", "tributaries", "Tributaries (area of interest)", {"stroke": "#89cff0", "stroke-width": 2}),
+    ),
+    "aoi-watersheds": (_AOI_AREA_ITEM,),
+    "aoi-corridor": (_AOI_AREA_ITEM,),
 }
 MAP_LAYER_KINDS |= set(AOI_MAP_LAYERS)
 
@@ -643,18 +652,31 @@ def _water_surface_init(
                 "style": {"fill": colour, "fill-opacity": 0.35, "stroke": colour, "stroke-width": 1.5},
             })
             workbench.append(zone_id)
-    for kind, (variant_key, layer_name, style) in AOI_MAP_LAYERS.items():
-        if kind in map_layers:
-            # AOI change: always the CURRENT reach; id and URL name it, so a reach switch
-            # (which reloads the init) draws the new reach's line / corridor.
-            reach = _current_reach_id()
-            layer_id = f"alzette-{kind}-{reach}"
+    shown_aoi = set()
+    for kind, items in AOI_MAP_LAYERS.items():
+        if kind not in map_layers:
+            continue
+        # AOI change: always the CURRENT reach; id and URL name it, so a reach switch
+        # (which reloads the init) draws the new reach's line / area.
+        reach = _current_reach_id()
+        for suffix, variant_key, layer_name, style in items:
+            if suffix in shown_aoi:  # "aoi-corridor" and "aoi-watersheds" both asked for
+                continue
+            shown_aoi.add(suffix)
+            layer_id = f"alzette-aoi-{suffix}-{reach}"
+            if variant_key == "tributaries":
+                url = url_for("eddie_aoi.reach_tributaries_geojson", reach_id=reach, _external=True)
+            else:
+                if variant_key is None:
+                    from eddie_aoi.publish import shown_area_key  # pylint: disable=import-outside-toplevel
+                    variant_key = shown_area_key()
+                url = url_for("eddie_aoi.reach_variants_geojson", reach_id=reach, variant_key=variant_key,
+                              _external=True)
             catalog.append({
                 "id": layer_id,
                 "type": "geojson",
                 "name": layer_name,
-                "url": url_for("eddie_aoi.reach_variants_geojson", reach_id=reach, variant_key=variant_key,
-                               _external=True),
+                "url": url,
                 "clampToGround": True,
                 "style": style,
             })

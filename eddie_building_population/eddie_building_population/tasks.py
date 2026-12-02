@@ -1,4 +1,4 @@
-"""EDDIE Celery task: Pegah's building population and non-residential water-fee model.
+"""EDDIE Celery task: Pegah's building population model.
 
 base tables (PostGIS) -> AOI-filtered query -> pure model -> building_population (PostGIS) -> 4326 view -> GeoServer
 """
@@ -11,7 +11,6 @@ from eddie_base_data.publish import publish_view, write_derived
 from eddie_base_data.query import AOI_SQL, aoi_params, read_table, resolve_aoi
 
 from .population_model import calculate_population_and_heights
-from .simple_economic_model import process_non_residential_impact
 
 TABLE = "building_population"
 TARGET_CRS = "EPSG:2169"
@@ -54,8 +53,7 @@ def assert_commune_totals_conserved(buildings) -> None:
 
 
 @app.task(name="eddie_building_population.tasks.compute_building_population")
-def compute_building_population(total_water_volume: float = 100000.0, percentage: float = 0.10,
-                                unit_price: float = 7.0) -> dict:
+def compute_building_population() -> dict:
     engine = setup_environment.get_database()
     with engine.connect() as conn:
         scope = resolve_aoi(conn, TABLE)
@@ -64,8 +62,10 @@ def compute_building_population(total_water_volume: float = 100000.0, percentage
     # Whole communes go in, so a building's estimate does not depend on the AOI; the AOI only selects rows after.
     buildings = calculate_population_and_heights(**inputs, target_crs=TARGET_CRS)
     assert_commune_totals_conserved(buildings)
+    # The old non-residential water-fee pool model (simple_economic_model.py) is no longer run:
+    # Pegah's scenario 1 in eddie_water_fees replaces it. The module is kept in the repository,
+    # just not called here, and building_population no longer carries its columns.
     in_aoi = buildings[buildings["in_aoi"]]
-    in_aoi = process_non_residential_impact(in_aoi, total_water_volume, percentage, unit_price)
     in_aoi = in_aoi.drop(columns=INTERMEDIATE_COLUMNS, errors="ignore")
 
     write_derived(engine, TABLE, in_aoi, scope)

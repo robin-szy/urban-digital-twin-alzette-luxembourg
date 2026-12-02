@@ -5,9 +5,10 @@ be copied out of `users/Pegah/`:
 
 * **scenario 1, seasonal river tariff** — `src/timeseries_model_first_scenario.py`: the gauge
   readings give a total river volume every 15 minutes, which becomes a tariff shared by the
-  non-residential buildings by footprint. The task runs the gauge series over the **season's
-  own dates** and sums its intervals, so `water_fee_season_eur` is what a building owes for
-  the whole season (the mean interval fee is kept for reference).
+  non-residential buildings by footprint. The series is run over the **season's own dates**,
+  but its intervals are **averaged, not summed**: the mean stage of each gauge gives one mean
+  standing volume, one 4 % pool and one tariff, so `water_fee_season_eur` is one charge for
+  the season, not 8 832 of them.
 * **scenario 2, seasonal rain** — `seasonal_rain.py` (Lagloire's module) +
   `src/simple_model_second_scenario.py`: the rain of a season on the roofs becomes a volume,
   shared by footprint over **all** buildings.
@@ -15,11 +16,12 @@ be copied out of `users/Pegah/`:
   closer a building is to the water, the higher the levy, `150 € × (1 − distance / 50 m)`
   inside 50 m and 0 beyond.
 * **scenario 4, water-quality surcharge** — `src/simple_model_fourth_scenario.py`:
-  `footprint × pollution multiplier × 2.5 €/m²`, the multiplier from OSM (3.0 industrial,
-  1.0 residential, 2.0 for commercial / blank / unclassified).
-* **scenario 5, water consumption** — `src/simple_model_fifth_scenario.py`: 160 l per person
-  for residential buildings and `footprint × floors × 0.80 × 160/3 l` for the
-  non-residential ones, at 0.005 €/l.
+  `footprint × pollution multiplier × 0.5 €/m²`: 3.0 for an industrial OSM `type`,
+  1.0 residential (from the cadastre's `building_type`, OSM as fallback), 2.0 for
+  commercial / blank / unclassified — so the standard band pays 1 €/m².
+* **scenario 5, water consumption** — `src/simple_model_fifth_scenario.py`: 0.16 m³ (160 l)
+  per person for residential buildings and `footprint × floors × 0.80 × 0.16/3 m³` for the
+  non-residential ones, at 5 €/m³ — m³ and €/m³, like every other scenario.
 
 All five write **extra columns on the existing `building_population` rows** — no new table, no
 new GeoServer layer. The map layer `input_layers:building_population_4326` (tick
@@ -33,9 +35,9 @@ buildings, and the panel reads the totals back from `/water-fees/summary.json`.
 | `water_area_share_15min` | share of the non-residential footprint (0 for residential / unclassified) |
 | `allocated_water_volume_15min_m3` | mean pool of the window × share |
 | `water_fee_15min_mean_eur` | mean tariff of the window × share — the typical 15-minute charge |
-| `water_fee_season_eur` | sum of the season's interval tariffs × share — **scenario 1's fee for the season** |
-| `allocated_water_volume_season_m3` | the season's tariff pool × share |
-| `tariff_total_eur_season`, `water_volume_season_m3` | the season's tariff pool and the river volume measured over it |
+| `water_fee_season_eur` | the season's charge × share — **scenario 1's fee for the season** (mean level, not the sum of the intervals) |
+| `allocated_water_volume_season_m3` | the season's mean tariff pool × share |
+| `tariff_total_eur_season`, `water_volume_season_m3` | the season's tariff at the mean level and the mean standing volume it prices |
 | `water_fee_15min_min_eur`, `water_fee_15min_max_eur` | cheapest / dearest interval × share |
 | `tariff_mean_eur_15min`, `tariff_intervals_15min` | the window's tariff and how many intervals priced |
 | `gauge_quality_15min` | weakest interval label: `observed` / `interpolated` / `carried` / `missing` |
@@ -47,13 +49,16 @@ buildings, and the panel reads the totals back from `/water-fees/summary.json`.
 | `distance_to_river_m` | shortest distance from the footprint to the mapped watercourse |
 | `flood_risk_fee_eur` | **scenario 3's levy**: 150 € at 0 m, falling to 0 at 50 m |
 | `pollution_multiplier` | scenario 4's OSM runoff factor (3.0 / 2.0 / 1.0) |
-| `water_quality_charge_eur` | **scenario 4's surcharge**: footprint × multiplier × 2.5 €/m² |
-| `water_consumption_liters`, `water_consumption_m3` | scenario 5's water the building consumes |
-| `water_consumption_cost_eur` | **scenario 5's cost** at 0.005 €/l |
+| `water_quality_charge_eur` | **scenario 4's surcharge**: footprint × multiplier × 0.5 €/m² |
+| `water_consumption_m3` | scenario 5's water the building consumes, in m³ |
+| `water_consumption_cost_eur` | **scenario 5's cost** at 5 €/m³ |
 | `water_fees_computed_utc` | when this task last wrote the scope |
 
-The existing pool-model columns (`area_share`, `allocated_water_volume`, `total_cost`) are
-left alone: the two models sit side by side, so the old numbers stay comparable.
+The old pool-model columns (`area_share`, `allocated_water_volume`, `total_cost`,
+`total_water_baseline`, `extra_water_pool`, `unit_price`) were **removed from EDDIE on
+2026-11-27** (user request): Pegah's scenario 1 replaces that model, so the click card no
+longer shows a second, older price next to the five scenarios. The model's code
+(`eddie_building_population/simple_economic_model.py`) is kept in the repository.
 
 ## Install (three steps, all outside `users/Pegah/`)
 
@@ -82,8 +87,8 @@ back to an explicit window.
 
 The same panel also sets scenarios 3-5, which used to be backend defaults only: *Flood zone*
 (`distance_threshold`, m), *Flood levy* (`flood_risk_base_fee`, €), *Quality fee*
-(`quality_unit_price`, €/m²), *Use per person* (`liters_per_person`, l), *Use fee*
-(`unit_price_per_liter`, €/l) and *Usable floor space* (`usable_space_pct`, 0-1). The API
+(`quality_unit_price`, €/m²), *Use per person* (`m3_per_person`, m³), *Use fee*
+(`unit_price_per_m3`, €/m³) and *Usable floor space* (`usable_space_pct`, 0-1). The API
 accepts the same fields.
 
 Without the interface:
@@ -160,13 +165,13 @@ writes.
 * Timestamps are treated as UTC, as the collector stores them; around a clock change a
   period boundary can shift by an hour.
 * With `tariff_period = season` (the default) the gauges are read from the first to the last
-  day of the chosen season — 8 832 intervals for summer 2024 — and their tariffs are
-  **summed**: the money owed for the season, not the money of one interval. Over summer 2024
-  the river carries about 1.30 billion m³ through the two mapped sections, so the 4 % pool
-  at 7 €/m³ is about 363 M€ for the scope and dominates the five-scenario total. That is the
-  source model's rate applied continuously; if the levy is meant per interval, a day or a
-  month, the period has to be stated and the rate scaled to it. The share is the `percentage`
-  parameter (default 0.04, formerly 0.10).
+  day of the chosen season — 8 832 intervals for summer 2024 — and their **mean** level is
+  charged: the stages are averaged into one height, giving one mean standing volume
+  (about 146 660 m³ over summer 2024), one 4 % pool and a tariff of about 41 065 € for the
+  scope, shared by footprint. The intervals are *not* summed: charging each of them would
+  bill the same river 8 832 times and inflate scenario 1 to ~363 M€ (≈41× the real Alzette
+  throughput, MQ 3.96 m³/s). The share is the `percentage` parameter (default 0.04, formerly
+  0.10).
 * `tariff_period = window` keeps the earlier behaviour: the `gauge_start` / `gauge_end`
   window, and `water_fee_15min_mean_eur` is the fee shown.
 
@@ -187,11 +192,15 @@ writes.
 
 **Scenario 4 (water-quality surcharge)**
 
-* The pollution multiplier comes from the OSM `type` tag of the building's footprint
-  (3.0 industrial, 1.0 residential, 2.0 for commercial and for buildings without an OSM
-  match), exactly as `simple_model_fourth_scenario.py` classifies it.
-* It is a charge on the footprint (2.5 €/m² × multiplier), so it dominates the total of the
-  five scenarios: it is a levy on sealed area, not an annual water bill.
+* The pollution multiplier uses the cadastre's `building_type` for residential (3.0
+  industrial from the OSM `type` tag, 1.0 residential, 2.0 for commercial / blank /
+  unclassified), unlike `simple_model_fourth_scenario.py`, which only reads the OSM tag: the
+  spatial join misses most buildings, so 10,373 houses of the km 35-50 scope used to be
+  charged as "other".
+* The unit price is **0.5 €/m² per multiplier unit**, not the source model's 2.5: at 2.5 the
+  standard band paid 5 €/m² of footprint, 3 to 9 times a real stormwater levy (0.4–2.0 €/m²
+  a year in Germany), and the scenario swamped the other four. At 0.5 the bands are
+  0.50 / 1.00 / 1.50 €/m² and the scenario sits beside scenarios 2 and 5.
 
 **Scenario 5 (water consumption)**
 

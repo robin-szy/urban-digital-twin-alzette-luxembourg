@@ -153,6 +153,7 @@ def test_default_registry_holds_every_variant():
         "hq100",
         "hq_extreme",
         "watersheds",
+        "watersheds_gauged",
     ]
 
 

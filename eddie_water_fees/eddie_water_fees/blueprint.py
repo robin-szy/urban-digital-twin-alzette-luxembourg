@@ -36,7 +36,7 @@ BUILDING_COLUMNS = (
     "rain_mm_season", "rainwater_unit_price_eur_per_m3", "rain_season", "rain_source",
     "distance_to_river_m", "flood_risk_fee_eur",
     "pollution_multiplier", "water_quality_charge_eur",
-    "water_consumption_liters", "water_consumption_m3", "water_consumption_cost_eur",
+    "water_consumption_m3", "water_consumption_cost_eur",
     "water_fees_computed_utc",
 )
 
@@ -47,9 +47,9 @@ PARAMETERS = {
     "rainwater_unit_price": (4.5, 0.0, 1000.0),
     "distance_threshold": (50.0, 0.0, 10000.0),
     "flood_risk_base_fee": (150.0, 0.0, 1e6),
-    "quality_unit_price": (2.5, 0.0, 1000.0),
-    "liters_per_person": (160.0, 0.0, 10000.0),
-    "unit_price_per_liter": (0.005, 0.0, 100.0),
+    "quality_unit_price": (0.5, 0.0, 1000.0),
+    "m3_per_person": (0.16, 0.0, 100.0),
+    "unit_price_per_m3": (5.0, 0.0, 1000.0),
     "usable_space_pct": (0.80, 0.0, 1.0),
 }
 SEASONS = ("winter", "spring", "summer", "autumn")
@@ -179,12 +179,12 @@ def _tariff_detail(values: dict) -> str:
     parts = []
     intervals = values.get("tariff_intervals_15min")
     if intervals:
-        parts.append(f"sum of {intervals} intervals")
+        parts.append(f"mean of {intervals} 15-minute intervals")
     parts.append(f"gauges {stamp(values.get('gauge_window_start_utc'))} to "
                  f"{stamp(values.get('gauge_window_end_utc'))} UTC")
     volume = _number(values.get("water_volume_season_m3"))
     if volume is not None:
-        parts.append(f"{volume:,.0f} m\u00b3 of river water in the season")
+        parts.append(f"{volume:,.0f} m\u00b3 mean standing river water")
     if values.get("gauge_quality_15min"):
         parts.append(str(values["gauge_quality_15min"]))
     low = _number(values.get("water_fee_15min_min_eur"))
@@ -216,6 +216,10 @@ def _quality_detail(values: dict) -> str:
     if multiplier is not None:
         kind = {3.0: "industrial", 2.0: "commercial / other", 1.0: "residential"}.get(multiplier)
         parts.append(f"\u00d7{multiplier:g}" + (f" {kind} runoff" if kind else " runoff"))
+    charge = _number(values.get("water_quality_charge_eur"))
+    if charge is not None and footprint:
+        # What this building actually pays per m²: the unit price times its band.
+        parts.append(f"\u20ac{charge / footprint:,.2f}/m\u00b2")
     return "; ".join(parts)
 
 
@@ -235,9 +239,9 @@ def _consumption_detail(values: dict) -> str:
         parts.append(f"{volume:,.1f} m\u00b3")
     if _is_residential_building(values.get("building_type")):
         population = _number(values.get("est_population"))
-        parts.append(f"{population:,.1f} people \u00d7 160 l" if population else "no population: 0 l")
+        parts.append(f"{population:,.1f} people \u00d7 0.16 m\u00b3" if population else "no population: 0 m\u00b3")
     else:
-        parts.append("non-residential: usable floor space (footprint \u00d7 floors \u00d7 80 %) \u00d7 160/3 l")
+        parts.append("non-residential: usable floor space (footprint \u00d7 floors \u00d7 80 %) \u00d7 0.16/3 m\u00b3")
     return "; ".join(parts)
 
 
@@ -311,7 +315,7 @@ def water_fees_building(building_id: str) -> ResponseValue:
     # AOI change (Robin, 2026-11-25): a NULL tariff now means "not computed for this reach"
     # (outside the gauge coverage), so it stays None - the popup shows "–" - instead of
     # becoming 0.0. The total then leaves it out, and the note says so.
-    # The season total is what the building owes for the season; a result written before it
+    # The season charge is what the building owes for the season; a result written before it
     # existed falls back to the mean interval fee.
     season_fee = _number(values.get("water_fee_season_eur"))
     tariff = season_fee if season_fee is not None else _number(values.get("water_fee_15min_mean_eur"))
@@ -335,7 +339,7 @@ def water_fees_building(building_id: str) -> ResponseValue:
         "scenarios": [
             {
                 "id": "river_tariff",
-                "name": "Scenario 1 \u00b7 river water tariff (season total)",
+                "name": "Scenario 1 \u00b7 river water tariff (season, mean level)",
                 "cost_eur": tariff,
                 "volume_m3": (_number(values.get("allocated_water_volume_season_m3"))
                               if season_fee is not None
@@ -378,6 +382,8 @@ def water_fees_building(building_id: str) -> ResponseValue:
             "end": (values.get("gauge_window_end_utc").isoformat()
                     if hasattr(values.get("gauge_window_end_utc"), "isoformat") else None),
             "river_volume_m3": _number(values.get("water_volume_season_m3")),
+            # The season is charged on the mean level, so this volume is a mean, not a sum.
+            "river_volume_basis": "mean standing volume of the season",
         },
         "total_eur": round((tariff or 0.0) + rain + flood + quality + consumption, 2),
         "computed_utc": computed.isoformat() if hasattr(computed, "isoformat") else computed,

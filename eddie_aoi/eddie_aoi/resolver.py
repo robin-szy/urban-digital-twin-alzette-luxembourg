@@ -57,26 +57,37 @@ class Binding:
 
 #: dataset -> its area. THE registry: nothing else in the project defines an AOI.
 BINDINGS: dict[str, Binding] = {
-    # 500 m, not the 300 m planned for buildings: it is the band Devika's flood-cost
-    # study already uses (BUILDINGS_CORRIDOR_M), so people and damage are counted
-    # over the same area and stay comparable (team decision, 2026-11-20).
-    "building_population": Binding("corridor", {"half_width_m": 500.0}),
-    "flood_costs": Binding("corridor", {"half_width_m": 500.0}),
-    "landcover": Binding("corridor", {"half_width_m": 300.0}),
-    # 500 m (was 300): the 3D buildings must cover every building Pegah's and Devika's
-    # modules have a result for, or those results have nothing to click on (Robin, 2026-11-25).
-    "buildings": Binding("corridor", {"half_width_m": 500.0}),
-    # The official flood zones drawn on the map, cut to the same band (2026-11-25).
-    "flood_zones": Binding("corridor", {"half_width_m": 500.0}),
-    "addresses": Binding("corridor", {"half_width_m": 300.0}),
+    # 2026-12-02 (change aoi-alzette-watersheds): the building-level datasets moved from
+    # the 500 m / 300 m corridors to "watersheds" with river_band_m=500: the river's own
+    # sub-catchments along the reach, each whole, plus 500 m along the river on both banks
+    # (so no bank is left out where a tributary's catchment reaches the river). They share
+    # ONE area so every building with a result has a 3D footprint to click, and the counts
+    # describe the same area.
+    "building_population": Binding("watersheds", {"river_band_m": 500.0}),
+    "buildings": Binding("watersheds", {"river_band_m": 500.0}),
+    # The official flood zones drawn on the map, cut to the same area.
+    "flood_zones": Binding("watersheds", {"river_band_m": 500.0}),
+    "landcover": Binding("watersheds", {"river_band_m": 500.0}),
+    "addresses": Binding("watersheds", {"river_band_m": 500.0}),
+    "dem_publish": Binding("watersheds", {"river_band_m": 500.0}),
+    # The official HQextreme flood extent around the reach (approved by Devika, 2026-12-02;
+    # was the 500 m corridor): damage can only occur where water can reach, and HQ10 and
+    # HQ100 lie inside it. A building is assessed when it touches the extent (ST_Intersects
+    # in eddie_base_data.query.read_in_aoi). No fallback: without the layer this fails.
+    "flood_costs": Binding("hq_extreme"),
     # Replaces AOI_STATION_TOLERANCE_M = 1000.0 in eddie_water_level (task 10.2).
     "water_gauges": Binding("buffer", {"d": 1000.0}),
-    # Degrades to a 5 km buffer until a watershed layer exists.
-    "precipitation": Binding("watersheds"),
+    # Lagloire's gauge sections, which "watersheds" was until 2026-12-02: his rain area
+    # is unchanged. To use the river's own sub-catchments instead: Binding("watersheds").
+    # Degrades to a 5 km buffer when the layer is absent.
+    "precipitation": Binding("watersheds_gauged"),
+    # Not a computing module: water-level-control.js clips the drawn water to the
+    # 500 m corridor (variant key corridor_500). Bound here so it is still built for
+    # every reach now that no module computes over it (2026-12-02).
+    "water_clip": Binding("corridor", {"half_width_m": 500.0}),
     # Terrain analysis needs the contributing area around the reach, so its BUILD
     # extent is the envelope; only what it publishes is clipped narrower.
     "dem_build": Binding(ENVELOPE),
-    "dem_publish": Binding("corridor", {"half_width_m": 300.0}),
 }
 
 #: dataset -> the Celery task that recomputes it for the current reach.

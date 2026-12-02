@@ -51,8 +51,11 @@ def _reach_subset():
     # pylint: disable=import-outside-toplevel
     from sqlalchemy import text
     from eddie_aoi.current import current_reach
+    from eddie_aoi.resolver import binding_for
     from eddie_base_data.publish import current_area_filter
 
+    # AOI change (2026-12-02): areas from eddie_aoi.resolver.BINDINGS, no hardcoded corridor_500.
+    population_key = binding_for("building_population").key
     with _engine().connect() as conn:
         current = current_reach(conn).reach_id
         computed_for = conn.execute(text(
@@ -62,10 +65,10 @@ def _reach_subset():
             return None
         ids = set(conn.execute(text(
             "SELECT b.buildingid FROM flood_cost_buildings b JOIN flood_cost_lookup l ON l.run_id = b.run_id "
-            f"WHERE {current_area_filter(conn)}")).scalars().all())
+            f"WHERE {current_area_filter(conn, 'flood_costs')}")).scalars().all())
         in_reach = conn.execute(text(
-            "SELECT count(*) FROM building_population WHERE reach_id = :r AND variant_key = 'corridor_500'"),
-            {"r": current}).scalar()
+            "SELECT count(*) FROM building_population WHERE reach_id = :r AND variant_key = :v"),
+            {"r": current, "v": population_key}).scalar()
     return ids, int(in_reach or 0)
 
 

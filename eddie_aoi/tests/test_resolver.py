@@ -34,23 +34,30 @@ def test_unregistered_dataset_is_rejected_with_the_registered_names():
 @pytest.mark.parametrize(
     "dataset, key",
     [
-        ("building_population", "corridor_500"),
-        ("flood_costs", "corridor_500"),
-        ("landcover", "corridor_300"),
-        ("buildings", "corridor_500"),   # 300 -> 500 m with task 12.13 (3D buildings per reach)
-        ("addresses", "corridor_300"),
+        # change aoi-alzette-watersheds (2026-12-02): building-level datasets on the
+        # river's own sub-catchments, Lagloire's rain on his gauge sections.
+        ("building_population", "watersheds_500"),
+        ("flood_costs", "hq_extreme"),
+        ("landcover", "watersheds_500"),
+        ("buildings", "watersheds_500"),
+        ("flood_zones", "watersheds_500"),
+        ("addresses", "watersheds_500"),
         ("water_gauges", "buffer_1000"),
-        ("precipitation", "watersheds"),
+        ("precipitation", "watersheds_gauged"),
+        ("water_clip", "corridor_500"),
         ("dem_build", ENVELOPE),
-        ("dem_publish", "corridor_300"),
+        ("dem_publish", "watersheds_500"),
     ],
 )
 def test_each_binding_names_the_expected_variant(dataset, key):
     assert binding_for(dataset).key == key
 
 
-def test_people_and_costs_share_one_area():
-    assert BINDINGS["building_population"] == BINDINGS["flood_costs"]
+def test_building_level_datasets_share_one_area():
+    # Every building with a result must have a 3D footprint to click (spec aoi/resolution).
+    area = BINDINGS["buildings"]
+    for dataset in ("building_population", "flood_zones", "landcover", "addresses", "dem_publish"):
+        assert BINDINGS[dataset] == area, dataset
 
 
 def test_every_follower_is_a_bound_dataset():
@@ -79,7 +86,7 @@ def reach(conn, straight_river, straight_markers):
 
 @pytest.mark.integration
 def test_resolves_for_a_named_reach(conn, reach):
-    result = resolve(conn, "building_population", reach.reach_id, registry=default_registry())
+    result = resolve(conn, "water_clip", reach.reach_id, registry=default_registry())
 
     assert result.reach_id == reach.reach_id
     assert result.variant_key == "corridor_500"
@@ -93,7 +100,7 @@ def test_resolves_for_a_named_reach(conn, reach):
 def test_resolves_for_the_current_reach_when_none_is_named(conn, reach):
     set_current(conn, reach.reach_id)
 
-    result = resolve(conn, "flood_costs", registry=default_registry())
+    result = resolve(conn, "water_clip", registry=default_registry())
 
     assert result.reach_id == reach.reach_id
     assert result.is_fallback is False
@@ -115,15 +122,24 @@ def test_degraded_resolution_names_both_variants_and_the_reason(conn, reach):
     result = resolve(conn, "precipitation", reach.reach_id, registry=default_registry())
 
     assert result.degraded is True
-    assert result.requested == "watersheds"
+    assert result.requested == "watersheds_gauged"
     assert result.actual == "buffer"
-    assert result.variant_key == "watersheds"
+    assert result.variant_key == "watersheds_gauged"
     assert "has not been supplied" in result.degraded_reason
 
 
 @pytest.mark.integration
-def test_envelope_is_a_rectangle_covering_every_bound_variant(conn, reach):
-    registry = default_registry()
+def test_envelope_is_a_rectangle_covering_every_bound_variant(conn, reach, tmp_path):
+    # flood_costs is bound to hq_extreme, which has no fallback: give it a small layer.
+    import geopandas as gpd
+    from shapely.geometry import box
+
+    from eddie_aoi.constants import METRIC_CRS
+
+    gpd.GeoDataFrame([{"NAME": "hq", "geometry": box(2000, -300, 9000, 300)}], crs=METRIC_CRS).to_file(
+        tmp_path / "hqext.gpkg", driver="GPKG"
+    )
+    registry = default_registry(hq_extreme_path=tmp_path / "hqext.gpkg")
 
     result = resolve(conn, "dem_build", reach.reach_id, registry=registry)
 
@@ -165,6 +181,11 @@ def test_narrowing_a_terrain_build_extent_is_refused():
     with pytest.raises(PreparationError, match="terrain around the reach"):
         validate_binding("dem_build", Binding("corridor", {"half_width_m": 300.0}))
     validate_binding("dem_build", Binding(ENVELOPE))
+
+
+def test_flood_costs_are_measured_over_the_extreme_flood_extent():
+    # Approved by Devika (2026-12-02): damage only where water can reach.
+    assert BINDINGS["flood_costs"].variant == "hq_extreme"
 
 
 def test_the_live_registry_is_valid():
