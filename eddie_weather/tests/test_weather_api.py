@@ -248,36 +248,150 @@ def test_a_replay_gets_the_station_map_or_the_model_rain_day_by_day(client):
         weather_blueprint.prepare_rain_period([f"2024-10-{d:02d}" for d in range(1, 32)] + ["2024-11-01"])
 
 
-def test_the_rain_is_shown_for_the_section_and_upstream_or_the_whole_basin(client, monkeypatch):
-    from shapely.geometry import box  # pylint: disable=import-outside-toplevel
+def test_the_rain_is_shown_only_inside_the_area_of_interest(client, monkeypatch):
+    # 2026-12-02: the AOI itself (Robin's official watersheds + 500 m band), nothing upstream.
+    from shapely.geometry import LineString  # pylint: disable=import-outside-toplevel
     from eddie_weather import blueprint as weather_blueprint, tasks  # pylint: disable=import-outside-toplevel
     from weather_fakes import TODAY  # pylint: disable=import-outside-toplevel
-    scope = types.SimpleNamespace(reach_id="alzette_035000_050000", variant_key="watersheds", degraded=False)
-    monkeypatch.setattr(tasks, "_aoi_area_lonlat", lambda: (box(6.13, 49.45, 6.29, 49.75), scope))
+    band = LineString([(6.02, 49.50), (6.12, 49.62), (6.20, 49.70)]).buffer(0.006)
+    scope = types.SimpleNamespace(reach_id="alzette_035000_050000", variant_key="watersheds_500", degraded=False)
+    monkeypatch.setattr(tasks, "_aoi_area_lonlat", lambda: (band, scope))
     weather_blueprint._AREA_CACHE.clear()
     with ENGINE.begin() as conn:
         places = pipeline.load_places(conn)
         pipeline.fetch_archive(conn, places, dt.date(2024, 10, 9), dt.date(2024, 10, 11), fetch=FakeOpenMeteo(), today=TODAY)
 
     area = client.get("/weather/rain-area.json").get_json()
-    assert area["mode"] == "upstream" and area["label"] == "Alzette km 35–50 and upstream"
-    assert area["section"] == ["alzette-sub-3", "alzette-sub-4"] and len(area["places"]) == 4
-    assert area["cql"] == "place_id IN ('alzette-sub-1','alzette-sub-2','alzette-sub-3','alzette-sub-4')"
+    assert area["mode"] == "aoi" and area["label"] == "Alzette km 35–50" and area["variant_key"] == "watersheds_500"
+    assert area["key"].startswith("aoi-") and area["cql"] == f"area_key = '{area['key']}'"
+    assert area["layers"] == {"weather_rain_map": "weather_rain_map_aoi", "weather_rain_areas": "weather_rain_areas_aoi"}
+    assert 0 < area["area_km2"] < 60 and area["cells"] > 0 and area["note"] is None
+    assert client.get("/weather/rain-area.json").get_json() == area, "the same area, the same key"
+    assert client.post("/weather/rain-area.json", json={"mode": "basin"}).status_code == 405, "no choice any more"
     day = "start=2024-10-09T22:00Z&end=2024-10-10T22:00Z"
-    upstream = client.get(f"/weather/map/cells.json?{day}&area={area['key']}").get_json()
-    assert upstream["area"]["key"] == area["key"]
+    shown = client.get(f"/weather/map/cells.json?{day}&area={area['key']}").get_json()
+    assert shown["area"]["key"] == area["key"] and len(shown["cells"]["lon"]) == area["cells"]
+    assert len(shown["cells"]["share"]) == area["cells"] and shown["cells"]["parts"]
 
-    chosen = client.post("/weather/rain-area.json", json={"mode": "basin"}).get_json()
-    assert chosen["mode"] == "basin" and chosen["places"] is None and chosen["cql"] is None
-    whole = client.get(f"/weather/map/cells.json?{day}&area=basin").get_json()
-    assert len(whole["cells"]["lon"]) > len(upstream["cells"]["lon"]) and whole["area"]["label"] == "whole basin"
-    assert client.post("/weather/rain-area.json", json={"mode": "x"}).status_code == 400
+    # Another section: another area and key.
+    other = types.SimpleNamespace(reach_id="alzette_060000_065000", variant_key="watersheds_500", degraded=False)
+    monkeypatch.setattr(tasks, "_aoi_area_lonlat", lambda: (band.buffer(-0.003), other))
+    moved = client.get("/weather/rain-area.json").get_json()
+    assert moved["key"] != area["key"] and moved["label"] == "Alzette km 60–65" and moved["area_km2"] < area["area_km2"]
+
+    # A new section still being built (its tables busy): the previous area, said so, no waiting.
+    def busy():
+        raise RuntimeError("canceling statement due to lock timeout")
+    monkeypatch.setattr(tasks, "_aoi_area_lonlat", busy)
+    weather_blueprint._AREA_CACHE.clear()
+    previous = client.get("/weather/rain-area.json").get_json()
+    assert previous["key"] == moved["key"] and "still being prepared" in previous["note"]
 
     # Without the AOI module the whole basin is shown, and the answer says why.
-    client.post("/weather/rain-area.json", json={"mode": "upstream"})
     def missing():
         raise ImportError("No module named 'eddie_aoi'")
     monkeypatch.setattr(tasks, "_aoi_area_lonlat", missing)
     weather_blueprint._AREA_CACHE.clear()
     fallback = client.get("/weather/rain-area.json").get_json()
-    assert fallback["mode"] == "upstream" and fallback["places"] is None and "eddie_aoi" in fallback["note"]
+    assert fallback["mode"] == "basin" and fallback["cql"] is None and "eddie_aoi" in fallback["note"]
+    whole = client.get(f"/weather/map/cells.json?{day}&area=basin").get_json()
+    assert len(whole["cells"]["lon"]) > len(shown["cells"]["lon"]) and "share" not in whole["cells"]
+
+
+
+def test_the_stations_are_asked_every_15_minutes():
+    # 2026-12-02: the live service gives only the newest hour, so a missed request must be caught
+    # by the next one soon after, not the next morning.
+    from eddie_weather import tasks  # pylint: disable=import-outside-toplevel
+    live = [entry for entry in tasks.app.conf.beat_schedule.values()
+            if entry["task"] == "eddie_weather.tasks.update_stations" and entry.get("kwargs", {}).get("mode") == "live"]
+    assert len(live) == 1
+    assert sorted(live[0]["schedule"].minute) == [5, 20, 35, 50]
+
+
+def test_geoservers_description_is_kept_once_it_lists_every_layer(client, monkeypatch):
+    # 2026-12-02: GeoServer took 4.3 s for it on the twin; its times are replaced anyway.
+    import requests  # pylint: disable=import-outside-toplevel
+    from eddie_weather import blueprint as weather_blueprint, geoserver  # pylint: disable=import-outside-toplevel
+    from test_weather_map import CAPS_130  # pylint: disable=import-outside-toplevel
+
+    weather_blueprint._CAPABILITIES.clear()
+    full = CAPS_130.replace("</Layer></Layer>", "".join(
+        f"<Layer><Name>{name}</Name></Layer>" for name in geoserver.LAYERS) + "</Layer></Layer>", 1)
+    assert all(f"<Name>{name}</Name>" in full for name in geoserver.LAYERS)
+    state = {"text": CAPS_130, "calls": 0, "down": False}
+
+    class Answer:
+        status_code = 200
+
+        @property
+        def text(self):
+            return state["text"]
+
+    def fake_get(url, timeout=None, params=None):
+        state["calls"] += 1
+        if state["down"]:
+            raise requests.ConnectionError("down")
+        return Answer()
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    period = "/weather/wms/period/capabilities.xml?start=2026-11-26T00:00:00Z&end=2026-11-27T00:00:00Z"
+    client.get(period), client.get(period)
+    assert state["calls"] == 2, "a description without the new layers (not published yet) is asked again"
+    state["text"] = full
+    client.get(period), client.get(period), client.get("/weather/wms/latest/capabilities.xml")
+    assert state["calls"] == 3, "kept once complete"
+    state["down"] = True
+    monkeypatch.setattr(weather_blueprint, "CAPABILITIES_KEEP_S", 0.0)
+    answer = client.get(period)
+    assert answer.status_code == 200 and state["calls"] == 4, "GeoServer down: the last description"
+    weather_blueprint._CAPABILITIES.clear()
+    assert client.get(period).status_code == 502
+
+
+def test_the_map_reads_the_aoi_area_without_writing(monkeypatch):
+    # 2026-12-02: resolving marks the area used (an UPDATE), which waited for the worker's
+    # recompute of a new reach (5 to 9 minutes on the twin). A built area is now only read.
+    from shapely.geometry import box  # pylint: disable=import-outside-toplevel
+    from eddie_weather import tasks  # pylint: disable=import-outside-toplevel
+
+    stored = types.SimpleNamespace(reach_id="alzette_043000_046000", variant_key="watersheds_500",
+                                   geometry=box(78000, 72000, 79000, 74500), degraded=False, degraded_reason=None)
+    state = {"stored": stored, "resolved": 0}
+    lite = sa.create_engine("sqlite://")
+    fakes = {
+        "eddie_aoi": types.ModuleType("eddie_aoi"),
+        "eddie_aoi.db": types.SimpleNamespace(get_engine=lambda: lite),
+        "eddie_aoi.current": types.SimpleNamespace(current_reach=lambda conn: types.SimpleNamespace(reach_id="alzette_043000_046000")),
+        "eddie_aoi.resolver": types.SimpleNamespace(binding_for=lambda dataset: types.SimpleNamespace(key="watersheds_500")),
+        "eddie_aoi.variant_store": types.SimpleNamespace(read_variant=lambda conn, reach_id, key: state["stored"]),
+    }
+
+    def resolve_aoi(conn, dataset):
+        state["resolved"] += 1
+        return stored
+    fakes["eddie_base_data"] = types.ModuleType("eddie_base_data")
+    fakes["eddie_base_data.query"] = types.SimpleNamespace(resolve_aoi=resolve_aoi)
+    for name, module in fakes.items():
+        monkeypatch.setitem(sys.modules, name, module)
+
+    area, scope = tasks._aoi_area_lonlat()
+    assert state["resolved"] == 0 and scope.reach_id == "alzette_043000_046000" and scope.variant_key == "watersheds_500"
+    assert 6.1 < area.bounds[0] < 6.2 and 49.5 < area.bounds[1] < 49.7, "in lon/lat"
+    state["stored"] = None  # not built yet: resolved (which builds it)
+    tasks._aoi_area_lonlat()
+    assert state["resolved"] == 1
+
+
+def test_a_replay_of_the_coming_days_is_the_forecast(monkeypatch):
+    # 2026-12-03: the days to come are listed as forecast days, with the end of the forecast.
+    from eddie_weather import blueprint as weather_blueprint  # pylint: disable=import-outside-toplevel
+    now = pd.Timestamp.now(tz="UTC").floor("h")
+    today = now.floor("D")
+    with ENGINE.begin() as conn:
+        places = pipeline.load_places(conn)
+        pipeline.update_forecast(conn, places, fetch=FakeOpenMeteo(now=now), now=now)
+    days = [(today + pd.Timedelta(days=i)).date().isoformat() for i in (1, 2, 3)]
+    rain = weather_blueprint.prepare_rain_period(days)
+    assert rain["forecast_days"] == days and rain["model_days"] == days and rain["station_days"] == []
+    assert pd.Timestamp(rain["forecast_until"]) > today + pd.Timedelta(days=5)

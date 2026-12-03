@@ -564,7 +564,8 @@ def prepare_grid_period(conn: Connection, places: catchment.Places, start, end, 
 
 
 def aoi_rain(conn: Connection, places: catchment.Places, area: BaseGeometry, hour=None) -> dict:
-    """The latest measured rain over an area (lon/lat), from the map's 1 km cells inside it.
+    """The latest measured rain over an area (lon/lat), from the map's 1 km cells reaching into it
+    (the mean weighted by each cell's part inside the area).
 
     What Robin's AOI asks of its precipitation follower: the rain of the newest station hour
     over the current reach's watersheds. The hour is drawn on the map if it is not there yet.
@@ -578,20 +579,20 @@ def aoi_rain(conn: Connection, places: catchment.Places, area: BaseGeometry, hou
     following = hour + pd.Timedelta(hours=1)
     if db.grid_hours(conn, hour, following) == 0:
         update_grid(conn, places, hour, following)
-    cells = pd.DataFrame(conn.execute(sa.select(db.grid_cells_table.c.cell_id, db.grid_cells_table.c.lon,
-                                                db.grid_cells_table.c.lat)).mappings().all(),
-                         columns=["cell_id", "lon", "lat"])
-    inside = cells[shapely.contains_xy(area, cells["lon"].to_numpy(), cells["lat"].to_numpy())] \
-        if not cells.empty else cells
+    # The cells reaching into the area, each weighted by its part inside it (2026-12-02: the AOI is
+    # now the official watersheds + a 500 m band, narrower than a cell in places).
+    parts = [p for p in area_parts(conn, area, simplify_deg=0.0)["parts"] if p["kind"] == "cell"]
+    share = {p["part_id"]: p["share"] for p in parts}
     values = db.read_grid_values(conn, hour, following)
-    mine = values[values["cell_id"].isin(set(inside["cell_id"]))] if not values.empty else values
+    mine = values[values["cell_id"].isin(set(share))] if not values.empty else values
     rain = mine["rain_mm"] if not mine.empty else pd.Series(dtype=float)
+    weights = mine["cell_id"].map(share) if not mine.empty else pd.Series(dtype=float)
     return {
         "status": "success",
         "timestamp": hour.isoformat(),
-        "cells": int(len(inside)),
+        "cells": int(len(share)),
         "cells_with_value": int(len(mine)),
-        "mean_mm": round(float(rain.mean()), 2) if len(rain) else None,
+        "mean_mm": round(float((rain * weights).sum() / weights.sum()), 2) if len(rain) and weights.sum() else None,
         "max_mm": round(float(rain.max()), 2) if len(rain) else None,
         "method": catchment.MEASURED_METHOD,
         "layer": f"weather:{db.RAIN_MAP_VIEW}",
@@ -619,7 +620,7 @@ def _cells_with_places(conn: Connection) -> pd.DataFrame:
 
 
 def rain_cells(conn: Connection, places: catchment.Places, start=None, end=None, latest: Optional[int] = None,
-               area: Optional[Sequence[str]] = None) -> dict:
+               area: Optional[pd.DataFrame] = None, now: Optional[pd.Timestamp] = None) -> dict:
     """The rain of each 1 km cell per hour as compact numbers, for the twin's falling rain (weather-rain3d.js).
 
     Either the hours [start, end) (UTC, at most RAIN_CELLS_MAX_HOURS) or the ``latest`` n hours the
@@ -633,8 +634,15 @@ def rain_cells(conn: Connection, places: catchment.Places, start=None, end=None,
       so the cells of one sub-catchment share a value. ``quality`` says final or provisional;
     * ``source: null``: no value at all (not stored yet): nothing to show, not "dry".
 
-    ``area`` (sub-catchment ids, see :func:`section_and_upstream`) keeps only their cells; None
-    keeps the whole basin.
+    A model hour that has not happened yet (from ``now``, default the current time) has
+    ``forecast: true`` (2026-12-03): the forecast (DWD ICON via Open-Meteo), stored up to about
+    7 days ahead, shown as forecast, not measured.
+
+    ``area`` (the cells' parts of an area, :func:`area_parts` / ``db.read_area_parts``: part_id
+    = cell_id, share, geojson) keeps only the cells that reach into it, and gives each its
+    ``share`` inside the area and, for a cell only partly inside, its part's outline (``parts``:
+    cell index -> polygons of rings of [lon, lat]), so the drops fall inside the area only.
+    None keeps the whole basin.
     """
     if latest is not None:
         newest = db.last_station_time(conn)
@@ -672,11 +680,19 @@ def rain_cells(conn: Connection, places: catchment.Places, start=None, end=None,
                     message="No rain stored for these hours yet: the stations cover their last 366 days, "
                             "the model rain the years the backfill has reached.")
     cells = _cells_with_places(conn)
+    shares, parts = None, {}
     if area is not None:
-        cells = cells[cells["place_id"].isin(set(area))].reset_index(drop=True)
+        by_cell = area.set_index("part_id")
+        cells = cells[cells["cell_id"].isin(set(by_cell.index))].reset_index(drop=True)
+        shares = [round(float(by_cell.at[c, "share"]), 3) for c in cells["cell_id"]]
+        for i, cell_id in enumerate(cells["cell_id"]):
+            if shares[i] < FULL_SHARE:
+                parts[str(i)] = _rings(by_cell.at[cell_id, "geojson"])
     index = {cell: i for i, cell in enumerate(cells["cell_id"])}
     members = {place: [index[c] for c in group["cell_id"]] for place, group in cells.groupby("place_id")}
-    hours, counts = [], {"stations": 0, "model": 0, "none": 0}
+    hours, counts = [], {"stations": 0, "model": 0, "none": 0, "forecast": 0}
+    now = pd.Timestamp.now(tz="UTC") if now is None else pd.Timestamp(now)
+    now = (now.tz_localize("UTC") if now.tzinfo is None else now.tz_convert("UTC")).floor("h")
     for time in times:
         group = by_hour.get(time)
         if group is not None:
@@ -694,6 +710,9 @@ def rain_cells(conn: Connection, places: catchment.Places, start=None, end=None,
         qualities = {q for q in model_quality.loc[time].dropna()}
         hour = {"time": time.isoformat(), "measured": False, "source": "model",
                 "quality": db.PROVISIONAL if db.PROVISIONAL in qualities else db.FINAL, "i": [], "mm": []}
+        if time >= now:
+            hour["forecast"] = True
+            counts["forecast"] += 1
         for place, value in row.items():
             if pd.notna(value) and value >= RAIN_CELLS_MIN_MM:
                 cell_ids = members.get(place, [])
@@ -702,18 +721,94 @@ def rain_cells(conn: Connection, places: catchment.Places, start=None, end=None,
         hours.append(hour)
         counts["model"] += 1
     status = "ready" if counts["model"] == 0 else ("model" if counts["stations"] == 0 else "mixed")
-    return dict(answer, status=status, hours_by_source=counts,
-                cells={"lon": [round(float(v), 5) for v in cells["lon"]],
-                       "lat": [round(float(v), 5) for v in cells["lat"]]},
-                hours=hours)
+    listed = {"lon": [round(float(v), 5) for v in cells["lon"]], "lat": [round(float(v), 5) for v in cells["lat"]]}
+    if shares is not None:
+        listed.update(share=shares, parts=parts)
+    return dict(answer, status=status, hours_by_source=counts, cells=listed, hours=hours)
 
 
-RAIN_AREA_SETTING = "rain_area"
-RAIN_AREA_MODES = ("upstream", "basin")
+FULL_SHARE = 0.999  # a cell this much inside an area counts as whole: no outline sent
+
+
+def _rings(geojson: dict) -> List[List[List[List[float]]]]:
+    """A (multi)polygon as polygons of rings of [lon, lat], rounded to about a metre."""
+    geometry = shape(geojson)
+    polygons = list(geometry.geoms) if hasattr(geometry, "geoms") else [geometry]
+    out = []
+    for polygon in polygons:
+        if polygon.is_empty or polygon.geom_type != "Polygon":
+            continue
+        rings = [polygon.exterior] + list(polygon.interiors)
+        out.append([[[round(x, 5), round(y, 5)] for x, y in ring.coords] for ring in rings])
+    return out
+
+
+def area_parts(conn: Connection, area: BaseGeometry, simplify_deg: float = 0.0001) -> dict:
+    """An area of interest (lon/lat) cut into the parts the rain is stored on (2026-12-02).
+
+    * ``cells``: every 1 km cell that reaches into the area, with its part inside the area and
+      ``share`` (that part / the cell; a cell's rain is the same all over it, so the part simply
+      keeps the cell's value);
+    * ``places``: every sub-catchment that reaches into the area, cut to it (the model rain of the
+      days the stations do not cover is one value per sub-catchment).
+
+    The outline is simplified to about 10 m (``simplify_deg``), far below the cells' 1 km. Areas
+    and shares are measured in km² (equal-area projection).
+    """
+    area = catchment._clean(area)  # pylint: disable=protected-access
+    if simplify_deg:
+        area = catchment._clean(area.simplify(simplify_deg, preserve_topology=True))  # pylint: disable=protected-access
+    cells = _cells_with_places(conn)
+    bounds = pd.DataFrame(conn.execute(sa.select(db.grid_cells_table.c.cell_id, db.grid_cells_table.c.west,
+                                                 db.grid_cells_table.c.south, db.grid_cells_table.c.east,
+                                                 db.grid_cells_table.c.north)).mappings().all(),
+                          columns=["cell_id", "west", "south", "east", "north"])
+    cells = cells.merge(bounds, on="cell_id")
+    minx, miny, maxx, maxy = area.bounds
+    near = cells[(cells["east"] > minx) & (cells["west"] < maxx) & (cells["north"] > miny) & (cells["south"] < maxy)]
+    boxes = shapely.box(near["west"].to_numpy(), near["south"].to_numpy(), near["east"].to_numpy(),
+                        near["north"].to_numpy())
+    rows = []
+    for (_, cell), square in zip(near.iterrows(), boxes):
+        part = square.intersection(area)
+        if part.is_empty or part.area <= 0:
+            continue
+        part = _polygons(part)
+        if part is None:
+            continue
+        share = min(1.0, part.area / square.area)
+        rows.append({"kind": "cell", "part_id": cell["cell_id"], "place_id": cell["place_id"],
+                     "share": share, "area_km2": catchment.area_km2(part), "geojson": mapping(part)})
+    for place, geometry in place_geometries(conn).items():
+        geometry = catchment._clean(geometry)  # pylint: disable=protected-access
+        if not geometry.intersects(area):
+            continue
+        part = _polygons(geometry.intersection(area))
+        if part is None:
+            continue
+        rows.append({"kind": "place", "part_id": place, "place_id": place,
+                     "share": min(1.0, part.area / geometry.area) if geometry.area else 0.0,
+                     "area_km2": catchment.area_km2(part), "geojson": mapping(part)})
+    return {"area": area, "area_km2": catchment.area_km2(area), "parts": rows,
+            "cells": sum(1 for r in rows if r["kind"] == "cell")}
+
+
+def _polygons(geometry: BaseGeometry) -> Optional[BaseGeometry]:
+    """Only the polygons of an intersection (no lines or points where outlines touch)."""
+    if geometry.geom_type in ("Polygon", "MultiPolygon"):
+        return geometry
+    pieces = [g for g in getattr(geometry, "geoms", []) if g.geom_type in ("Polygon", "MultiPolygon")]
+    if not pieces:
+        return None
+    return shapely.union_all(pieces)
 
 
 def section_and_upstream(conn: Connection, section: BaseGeometry) -> Tuple[List[str], List[str]]:
     """The sub-catchments of an AOI section, and those plus every sub-catchment upstream of them.
+
+    Not used for the map since 2026-12-02 (the rain is shown only inside the AOI, as the teacher
+    asked: upstream reaches into France, where no station measures); kept for the river model,
+    whose water at a section is the rain of everything upstream.
 
     ``section`` is the section's precipitation area from Robin's AOI module (lon / lat): the whole
     sub-catchments its reach crosses (the "watersheds" variant, read from the twin's own outlines,

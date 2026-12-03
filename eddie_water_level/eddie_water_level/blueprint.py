@@ -619,9 +619,18 @@ def _water_surface_init(
                 "styles": "eddie_weather_rain_map",
             })
         if rain["model_days"]:
+            # 2026-12-03 (Lagloire): days still to come are the forecast (DWD ICON via
+            # Open-Meteo), named so; past days without stations stay the model rain (ERA5).
+            forecast = set(rain.get("forecast_days") or [])
+            if forecast and forecast >= set(rain["model_days"]):
+                kind, what = "forecast", "forecast DWD ICON, per sub-catchment, not measured"
+            elif forecast:
+                kind, what = "model", "model ERA5 and forecast DWD ICON, per sub-catchment, not measured"
+            else:
+                kind, what = "model", "model ERA5, per sub-catchment, not measured"
             rain_items.append({
-                "id": f"alzette-rainfall-model-{key}-{version}-w",
-                "name": f"Rainfall {label} (model ERA5, per sub-catchment, not measured)",
+                "id": f"alzette-rainfall-{kind}-{key}-{version}-w",
+                "name": f"Rainfall {label} ({what})",
                 "layers": "weather_rain_areas",
                 "styles": "eddie_weather_rain_areas",
             })
@@ -915,6 +924,7 @@ def terria_water_init_date(selected_date, buildings, without):
 
     times, _ = water_surface.gauge_stages(span["start_iso"], span["end_iso"])
     if not times:
+        rain = {}
         try:
             from eddie_weather.blueprint import prepare_rain_period
 
@@ -925,8 +935,12 @@ def terria_water_init_date(selected_date, buildings, without):
             has_rain = False
         what = span["first"] if not span["period"] else f"{span['first']} to {span['last']}"
         if not has_rain:
-            return jsonify({"status": "no_data",
-                            "message": f"No gauge readings and no rain stored for {what}."}), NOT_FOUND
+            message = f"No gauge readings and no rain stored for {what}."
+            # 2026-12-03 (Lagloire): a day past the stored forecast says how far it reaches.
+            until = rain.get("forecast_until")
+            if until and span["first"] >= until[:10]:
+                message = f"No forecast for {what}: the forecast reaches {until[:16].replace('T', ' ')} UTC."
+            return jsonify({"status": "no_data", "message": message}), NOT_FOUND
         return _water_surface_init(query, buildings, water=False)
 
     return _water_surface_init(query, buildings)

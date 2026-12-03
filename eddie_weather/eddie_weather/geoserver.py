@@ -1,4 +1,4 @@
-"""The weather's map layers in GeoServer: two time layers, with their colours, set up in code.
+"""The weather's map layers in GeoServer: four time layers, with their colours, set up in code.
 
 EDDIE's own helper (``eddie.geoserver.create_datastore_layer``) cannot give a layer a time
 dimension, reads the whole table to find its extent, and every layer of its workspaces is
@@ -9,7 +9,9 @@ weather layers are set up here instead, from the code, each time the worker star
 * in their own workspace, ``weather``, so they appear only where the twin chooses to show them;
 * ``weather_rain_map``: the measured rain on the fixed 1 km cells (stations, IDW), per hour;
 * ``weather_rain_areas``: the twin's rain of each sub-catchment per hour (measured, else
-  model, else forecast; the ``quality`` attribute says which), 2002 to a week ahead.
+  model, else forecast; the ``quality`` attribute says which), 2002 to a week ahead;
+* ``weather_rain_map_aoi`` and ``weather_rain_areas_aoi`` (2026-12-02): the same two cut to the
+  area of interest, filtered on ``area_key``: what the twin shows.
 
 Times are UTC, each hour labelled by its start, served as a regular hourly interval with
 nearest match, so the capabilities stay small and any time picks its hour.
@@ -67,6 +69,19 @@ LAYERS: Dict[str, Dict[str, str]] = {
         "abstract": "Hourly precipitation (mm) of each Alzette sub-catchment: measured where the "
                     "stations cover it, else ERA5, else ICON. Attribute quality says which. "
                     "Time: UTC, start of the hour.",
+        "style": "eddie_weather_rain_areas",
+    },
+    # 2026-12-02 (Lagloire): the same two, cut to the area of interest (filter area_key = '...').
+    db.RAIN_MAP_AOI_VIEW: {
+        "title": "Measured precipitation, 1 km, in the area of interest",
+        "abstract": "As weather_rain_map, cut to an area of interest (Robin's AOI: the official "
+                    "watersheds along the section and 500 m along the river). Filter on area_key.",
+        "style": "eddie_weather_rain_map",
+    },
+    db.RAIN_AREAS_AOI_VIEW: {
+        "title": "Precipitation per sub-catchment, in the area of interest",
+        "abstract": "As weather_rain_areas, cut to an area of interest: each part takes the rain of "
+                    "its sub-catchment. Filter on area_key.",
         "style": "eddie_weather_rain_areas",
     },
 }
