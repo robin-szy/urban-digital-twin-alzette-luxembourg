@@ -113,7 +113,8 @@ exit_hint() {
   case "$1" in
     137) echo "Exit 137: the process was killed, usually because Docker ran out of memory. Give Docker more memory" \
            "(Docker Desktop > Settings > Resources; with WSL2 set memory=8GB or more under [wsl2] in" \
-           "%UserProfile%\\.wslconfig, then run 'wsl --shutdown' and restart Docker Desktop)." ;;
+           "%UserProfile%\\.wslconfig, then run 'wsl --shutdown' and restart Docker Desktop). If the twin is" \
+           "still running from an earlier start, stop it first ($SELF stop): its services hold memory too." ;;
     124) echo "Exit 124: it ran longer than its time limit (see the message above)." ;;
     130|143) echo "Exit $1: interrupted." ;;
     *) echo "The output above shows what failed." ;;
@@ -456,7 +457,8 @@ build_rem() {
   mkdir -p "$REM_DIR"
   local force_arg=False
   [[ $FORCE == 1 ]] && force_arg=True
-  compose run --rm --no-deps --entrypoint /venv/bin/python backend \
+  # GDAL_CACHEMAX: GDAL caches up to 5 % of the RAM by default, which doubled the peak (2026-12-03).
+  compose run --rm --no-deps -e GDAL_CACHEMAX=128 --entrypoint /venv/bin/python backend \
     -c "from eddie_water_level import rem; print('    REM:', rem.build(force=$force_arg))" 2>&1 | grep -v " INFO " || true
   [[ -f "$REM_DIR/rem.json" ]] || fail "The Relative Elevation Model was not built (see the output above)."
 }

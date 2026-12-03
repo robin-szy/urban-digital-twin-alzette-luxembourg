@@ -152,8 +152,9 @@ def dem_grid() -> dict:
         factor = max(int(round(WATER_GRID_M / dem.res[0])), 1)
         rows, cols = dem.height // factor, dem.width // factor
         grids = {"mean": np.full((rows, cols), np.nan, dtype="float32"), "top": np.full((rows, cols), np.nan, dtype="float32")}
-        # A band of rows at a time, to keep the memory low.
-        band = 500
+        # A band of rows at a time, to keep the memory low: about 512 DEM rows (2026-12-03: it was 500
+        # grid rows, i.e. 500 x factor DEM rows, several hundred MB with a coarse grid).
+        band = max(512 // factor, 1)
         for start in range(0, rows, band):
             count = min(band, rows - start)
             window = rasterio.windows.Window(0, start * factor, cols * factor, count * factor)

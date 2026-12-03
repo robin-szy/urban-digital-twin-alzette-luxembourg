@@ -91,6 +91,9 @@ REM_CORRIDOR_M = float(os.environ.get("REM_CORRIDOR_M", "700"))
 
 # Distance in metres searched on each side of a centreline point for the lowest DEM cell.
 BASE_SEARCH_M = float(os.environ.get("REM_BASE_SEARCH_M", "30"))
+# Rows of the DEM (and of the computation grid) the build reads and writes at a time (2026-12-03,
+# memory): it never holds a whole raster of the DEM's size.
+BUILD_BAND_ROWS = 512
 
 # Length in metres of the rolling median along the river that smooths the base surface.
 BASE_SMOOTHING_M = float(os.environ.get("REM_BASE_SMOOTHING_M", "15"))
@@ -171,22 +174,32 @@ def _base_profile() -> pd.DataFrame:
     points = centreline().copy()
     channel = gpd.GeoSeries([river_channel()], crs=2169).to_crs(dem_grid()["crs"]).iloc[0]
     with rasterio.open(TERRAIN_DEM) as dem:
-        heights = dem.read(1, masked=True).astype("float32").filled(np.nan)
-        transform = dem.transform
-        channel_cells = features.rasterize([(channel, 1)], out_shape=heights.shape, transform=transform,
-                                           fill=0, dtype="uint8", all_touched=True).astype(bool)
-    step = abs(transform.a)
-    offsets = np.arange(-BASE_SEARCH_M, BASE_SEARCH_M + step / 2, step)
-    # Across the river: left of the downstream direction.
-    nx, ny = -points["dy"].to_numpy(), points["dx"].to_numpy()
-    xs = points["x"].to_numpy()[:, None] + offsets[None, :] * nx[:, None]
-    ys = points["y"].to_numpy()[:, None] + offsets[None, :] * ny[:, None]
-    cols = np.floor((xs - transform.c) / transform.a).astype(int)
-    rows = np.floor((ys - transform.f) / transform.e).astype(int)
-    on = (rows >= 0) & (rows < heights.shape[0]) & (cols >= 0) & (cols < heights.shape[1])
-    sampled = np.where(on, heights[np.clip(rows, 0, heights.shape[0] - 1), np.clip(cols, 0, heights.shape[1] - 1)], np.nan)
-    in_channel = on & channel_cells[np.clip(rows, 0, heights.shape[0] - 1), np.clip(cols, 0, heights.shape[1] - 1)]
-    del heights
+        transform, shape = dem.transform, dem.shape
+        step = abs(transform.a)
+        offsets = np.arange(-BASE_SEARCH_M, BASE_SEARCH_M + step / 2, step)
+        # Across the river: left of the downstream direction.
+        nx, ny = -points["dy"].to_numpy(), points["dx"].to_numpy()
+        xs = points["x"].to_numpy()[:, None] + offsets[None, :] * nx[:, None]
+        ys = points["y"].to_numpy()[:, None] + offsets[None, :] * ny[:, None]
+        cols = np.floor((xs - transform.c) / transform.a).astype(int)
+        rows = np.floor((ys - transform.f) / transform.e).astype(int)
+        on = (rows >= 0) & (rows < shape[0]) & (cols >= 0) & (cols < shape[1])
+        # 2026-12-03 (memory): the DEM and the channel are read band by band (BUILD_BAND_ROWS rows),
+        # each sample taken from its band, instead of holding the whole DEM and channel mask.
+        sampled = np.full(rows.shape, np.nan)
+        in_channel = np.zeros(rows.shape, dtype=bool)
+        for start in range(0, shape[0], BUILD_BAND_ROWS):
+            count = min(BUILD_BAND_ROWS, shape[0] - start)
+            here = on & (rows >= start) & (rows < start + count)
+            if not here.any():
+                continue
+            window = rasterio.windows.Window(0, start, shape[1], count)
+            heights = dem.read(1, window=window, masked=True).astype("float32").filled(np.nan)
+            channel_cells = features.rasterize([(channel, 1)], out_shape=heights.shape,
+                                               transform=rasterio.windows.transform(window, transform),
+                                               fill=0, dtype="uint8", all_touched=True).astype(bool)
+            sampled[here] = heights[rows[here] - start, cols[here]]
+            in_channel[here] = channel_cells[rows[here] - start, cols[here]]
 
     lowest, offset = np.full(len(points), np.nan), np.full(len(points), np.nan)
     for index in range(len(points)):
@@ -269,11 +282,8 @@ def build(force: bool = False) -> pathlib.Path:
             meta = dem.meta.copy()
             transform, shape, crs = dem.transform, dem.shape, dem.crs
             cells = water_cells(REM_CORRIDOR_M).to_crs(crs)
-            river_id = features.rasterize(
-                ((geometry, rivers.index(river) + 1) for river, geometry in zip(cells["river"], cells.geometry)
-                 if river in rivers),
-                out_shape=shape, transform=transform, fill=0, dtype="uint8",
-            )
+            river_shapes = [(geometry, rivers.index(river) + 1) for river, geometry in zip(cells["river"], cells.geometry)
+                            if river in rivers]
             trees = {}
             for index, river in enumerate(rivers):
                 own = np.flatnonzero((profile["river"] == river).to_numpy() & np.isfinite(profile["base"].to_numpy()))
@@ -286,12 +296,14 @@ def build(force: bool = False) -> pathlib.Path:
                 out.set_band_description(1, "REM (m above the base surface)")
                 out.set_band_description(2, "Base surface at the nearest channel point (m NG-L)")
                 out.set_band_description(3, "Nearest channel point (index in flood_grid.centreline)")
-                band = 512
-                for start in range(0, shape[0], band):
-                    count = min(band, shape[0] - start)
+                for start in range(0, shape[0], BUILD_BAND_ROWS):
+                    count = min(BUILD_BAND_ROWS, shape[0] - start)
                     window = rasterio.windows.Window(0, start, shape[1], count)
                     heights = dem.read(1, window=window, masked=True).astype("float32").filled(np.nan)
-                    ids = river_id[start: start + count]
+                    # The river cells of this band only (2026-12-03, memory: was a whole-DEM mask).
+                    ids = features.rasterize(river_shapes, out_shape=heights.shape,
+                                             transform=rasterio.windows.transform(window, transform),
+                                             fill=0, dtype="uint8") if river_shapes else np.zeros(heights.shape, "uint8")
                     rem = np.full(heights.shape, np.nan, dtype="float32")
                     base = np.full(heights.shape, np.nan, dtype="float32")
                     nearest = np.full(heights.shape, np.nan, dtype="float32")
@@ -311,8 +323,10 @@ def build(force: bool = False) -> pathlib.Path:
                     out.write(nearest, 3, window=window)
         os.replace(target, REM_CACHE_DIR / "rem.tif")
         profile[["river", "river_km", "s_m", "x", "y", "cx", "cy", "base"]].to_csv(REM_CACHE_DIR / "base.csv", index=False)
+        rem_on_grid = _rem_grid_uncached()
         for interval in CONTOUR_INTERVALS_M:
-            _write_overlay(interval)
+            _write_overlay(interval, rem_on_grid)
+        del rem_on_grid
         (REM_CACHE_DIR / "rem.json").write_text(json.dumps({"stamp": _dem_stamp(), "points": len(points)}, indent=1))
         _clear_caches()
         return REM_CACHE_DIR / "rem.tif"
@@ -344,7 +358,7 @@ def rem_grid() -> dict:
         factor = max(int(round(abs(grid["transform"].a) / source.res[0])), 1)
         rem = np.full((rows, cols), np.nan, dtype="float32")
         nearest = np.full((rows, cols), -1, dtype="int32")
-        band = 500
+        band = max(BUILD_BAND_ROWS // factor, 1)  # about 512 rows of rem.tif (was 500 grid rows)
         for start in range(0, rows, band):
             count = min(band, rows - start)
             window = rasterio.windows.Window(0, start * factor, cols * factor, count * factor)
@@ -506,10 +520,11 @@ def _overlay_path(interval: float) -> pathlib.Path:
     return REM_CACHE_DIR / f"overlay_{interval:g}m.tif"
 
 
-def _write_overlay(interval: float) -> None:
-    """The REM view for one contour interval on the computation grid: colour (RGBA) and contour mask."""
-    grid = dem_grid()
-    rem = _rem_grid_uncached()
+def _overlay_band(rem: np.ndarray, interval: float, last: bool) -> np.ndarray:
+    """
+    The 5 overlay bands (RGBA, contour mask) of a band of REM rows. Unless it is the last band, rem
+    holds one more row below, which only decides the contours and edges of its last row.
+    """
     shown = np.isfinite(rem) & (rem <= OVERLAY_MAX_M)
     fraction = np.clip(np.nan_to_num(rem, nan=0.0) / OVERLAY_MAX_M, 0.0, 1.0)
     bands = np.zeros((5,) + rem.shape, dtype="uint8")
@@ -527,21 +542,45 @@ def _write_overlay(interval: float) -> None:
     edge[:, :-1] |= ~(finite[:, :-1] & finite[:, 1:])
     edge[:-1, :] |= ~(finite[:-1, :] & finite[1:, :])
     bands[4] = np.where(line & ~edge & finite & (np.nan_to_num(rem, nan=np.inf) <= OVERLAY_MAX_M + interval), 255, 0)
-    meta = {"driver": "GTiff", "width": rem.shape[1], "height": rem.shape[0], "count": 5, "dtype": "uint8",
+    return bands if last else bands[:, :-1]
+
+
+def _write_overlay(interval: float, rem: np.ndarray | None = None) -> None:
+    """
+    The REM view for one contour interval on the computation grid: colour (RGBA) and contour mask.
+    Written band by band (2026-12-03, memory: was computed for the whole grid at once); rem is the
+    REM on the computation grid when the caller already has it.
+    """
+    grid = dem_grid()
+    rem = _rem_grid_uncached() if rem is None else rem
+    rows = rem.shape[0]
+    meta = {"driver": "GTiff", "width": rem.shape[1], "height": rows, "count": 5, "dtype": "uint8",
             "crs": grid["crs"], "transform": grid["transform"], "compress": "deflate", "tiled": True}
     with rasterio.open(_overlay_path(interval), "w", **meta) as out:
-        out.write(bands)
+        for start in range(0, rows, BUILD_BAND_ROWS):
+            stop = min(start + BUILD_BAND_ROWS, rows)
+            last = stop == rows
+            bands = _overlay_band(rem[start: stop if last else stop + 1], interval, last)
+            out.write(bands, window=rasterio.windows.Window(0, start, rem.shape[1], stop - start))
 
 
 def _rem_grid_uncached() -> np.ndarray:
+    """The REM on the computation grid (block means), read in bands as rem_grid() does."""
     grid = dem_grid()
     rows, cols = grid["shape"]
+    result = np.full((rows, cols), np.nan, dtype="float32")
     with rasterio.open(REM_CACHE_DIR / "rem.tif") as source:
         factor = max(int(round(abs(grid["transform"].a) / source.res[0])), 1)
-        blocks = source.read(1)[: rows * factor, : cols * factor].reshape(rows, factor, cols, factor)
-    valid = np.isfinite(blocks).sum(axis=(1, 3))
-    with np.errstate(invalid="ignore"):
-        return np.where(valid > 0, np.nansum(blocks, axis=(1, 3)) / np.maximum(valid, 1), np.nan).astype("float32")
+        band = max(BUILD_BAND_ROWS // factor, 1)
+        for start in range(0, rows, band):
+            count = min(band, rows - start)
+            window = rasterio.windows.Window(0, start * factor, cols * factor, count * factor)
+            blocks = source.read(1, window=window).reshape(count, factor, cols, factor)
+            valid = np.isfinite(blocks).sum(axis=(1, 3))
+            with np.errstate(invalid="ignore"):
+                result[start: start + count] = np.where(valid > 0, np.nansum(blocks, axis=(1, 3)) / np.maximum(valid, 1),
+                                                        np.nan)
+    return result
 
 
 def parse_interval(text) -> float:
