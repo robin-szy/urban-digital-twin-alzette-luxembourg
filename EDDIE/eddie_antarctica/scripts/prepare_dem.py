@@ -11,7 +11,7 @@ other step of a fresh setup.
                    and all of them win over what is already in the master DEM.
   --new            Discard the master DEM and build the terrain from only these files.
   --resolution     Pixel size of the merged DEM, in the master's CRS units (metres for LUREF).
-                   Defaults to the finest input. The merge works window by window (a few hundred MB
+                   Defaults to the finest input. GDAL streams the merge (a few hundred MB
                    of memory whatever the size), so this only sets the output's detail and file size.
   --no-tiles       Only save the master DEM and home camera; build the 3D tiles afterwards with
                    scripts/build_lidar_terrain.sh.
@@ -39,22 +39,22 @@ The master DEM (data/terrain/dem_merged.tif) keeps the original heights, NaN gap
 offset and gap fill are re-applied from clean data on every run.
 """
 import argparse
-from contextlib import ExitStack
 import json
 import math
 import os
 import pathlib
 import shutil
 import subprocess
+import sys
 import tempfile
+import threading
+import time
 from typing import List, Sequence
 
 import numpy as np
 import rasterio
-from affine import Affine
 from rasterio.crs import CRS
 from rasterio.vrt import WarpedVRT
-from rasterio.windows import Window
 from rasterio.warp import Resampling, calculate_default_transform, reproject, transform_bounds
 
 PROJECT_DIR = pathlib.Path(__file__).resolve().parent.parent
@@ -73,121 +73,185 @@ def sources_file(master: pathlib.Path) -> pathlib.Path:
     return master.with_suffix(".sources.json")
 
 
+# ---------------------------------------------------------------------------------------------------
+# Memory-safe, I/O-friendly merge (2026-12-03). On a Windows computer the repository is bind-mounted
+# into Docker through WSL2 (/mnt/c, 9p), where many small reads are very slow: the first in-memory
+# merge (rasterio.merge) was killed for lack of memory (exit 137), and the windowed one that replaced
+# it re-read the DEM's one-row strips for every window column and seemed to hang. Now each input is
+# first copied as one sequential stream to the disk of the computer running the script (the
+# container's own disk), GDAL warps them there into the output with bounded memory (GDAL_CACHE_MB,
+# WARP_MEMORY_MB), and only the finished file is copied back. Progress is printed at least every
+# PROGRESS_EVERY_S, and the run stops with a clear message after TIMEOUT_MIN.
+# ---------------------------------------------------------------------------------------------------
+
+# GDAL's block cache and warp buffer (MB): the merge needs about this much whatever the DEM's size.
+GDAL_CACHE_MB = 128
+WARP_MEMORY_MB = 128
+# Progress lines at least this often (seconds).
+PROGRESS_EVERY_S = 30
+# The whole run fails with a clear message after this many minutes (environment PREPARE_DEM_TIMEOUT_MIN).
+TIMEOUT_MIN = float(os.environ.get("PREPARE_DEM_TIMEOUT_MIN", "120"))
+COPY_CHUNK = 16 * 1024 * 1024
+
+_progress = {"phase": "starting", "done": "", "started": time.monotonic()}
+
+
+def _elapsed() -> str:
+    seconds = int(time.monotonic() - _progress["started"])
+    return f"{seconds // 60} min {seconds % 60:02d} s"
+
+
+def _report(phase: str, done: str) -> None:
+    """Record the progress; the heartbeat prints it."""
+    _progress.update(phase=phase, done=done)
+
+
+def start_heartbeat() -> None:
+    """Print the progress every PROGRESS_EVERY_S, and stop the run after TIMEOUT_MIN, from a daemon thread."""
+    def beat() -> None:
+        while True:
+            time.sleep(PROGRESS_EVERY_S)
+            print(f"    ... {_progress['phase']}: {_progress['done']} ({_elapsed()} elapsed)", flush=True)
+            if time.monotonic() - _progress["started"] > TIMEOUT_MIN * 60:
+                print(f"Error: preparing the master DEM took more than {TIMEOUT_MIN:g} min (stopped while "
+                      f"{_progress['phase']}). Check that Docker has enough memory and disk space, or raise "
+                      "PREPARE_DEM_TIMEOUT_MIN.", file=sys.stderr, flush=True)
+                os._exit(124)  # pylint: disable=protected-access  # stop the stuck main thread too
+    threading.Thread(target=beat, daemon=True).start()
+
+
+def copy_with_progress(source: pathlib.Path, target: pathlib.Path, phase: str) -> None:
+    """Copy a file as one sequential stream (fast even on a bind mount), reporting the MB copied."""
+    total = source.stat().st_size
+    copied = 0
+    _report(phase, f"0 of {total / 2**20:,.0f} MB")
+    with open(source, "rb") as src, open(target, "wb") as dst:
+        while chunk := src.read(COPY_CHUNK):
+            dst.write(chunk)
+            copied += len(chunk)
+            _report(phase, f"{copied / 2**20:,.0f} of {total / 2**20:,.0f} MB")
+
+
+def _on_grid(ds, crs, res: float, west: float, north: float) -> bool:
+    """True when a DEM's pixels are those of the output grid (same CRS and size, corners on the grid)."""
+    if ds.crs != crs or not np.allclose(ds.res, (res, res)):
+        return False
+    col, row = (ds.transform.c - west) / res, (north - ds.transform.f) / res
+    return abs(col - round(col)) < 1e-6 and abs(row - round(row)) < 1e-6
+
+
 def merge_dems(new_files: Sequence[pathlib.Path], output: pathlib.Path,
-               existing: pathlib.Path | None = None, resolution: float | None = None) -> None:
+               existing: pathlib.Path | None = None, resolution: float | None = None,
+               work_dir: pathlib.Path | None = None) -> None:
     """
-    Merge DEMs into one float32 GeoTIFF covering the union of their extents.
+    Merge DEMs into one float32 GeoTIFF covering the union of their extents, without holding them in memory.
+
+    The output grid is the one this script always used (rasterio.merge with target_aligned_pixels):
+    the existing master's CRS (else the first file's), the finest input resolution, and the union of
+    the extents snapped outwards to whole pixels. GDAL warps the inputs onto it in the order of
+    precedence, the later over the earlier where they have data. Inputs already on the grid (a lone
+    DEM, the usual case) are copied unchanged (nearest), their no-data turned into NaN; otherwise
+    every input is resampled bilinearly.
 
     Parameters
     ----------
     new_files : Sequence[pathlib.Path]
         DEMs to merge. Where they overlap, later files take precedence over earlier ones.
     output : pathlib.Path
-        Where to write the merged DEM. Pixels no input covers are NaN.
+        Where to write the merged DEM (tiled, DEFLATE, BigTIFF when needed). Pixels no input covers are NaN.
     existing : pathlib.Path | None
         A previously merged DEM. It has the lowest precedence, and its CRS is kept.
     resolution : float | None
         Pixel size of the output, in the units of its CRS. Defaults to the finest input resolution.
+    work_dir : pathlib.Path | None
+        A folder on a fast local disk: the inputs are copied there first (default: output's folder).
     """
-    # Never held in memory as a whole (2026-12-03: the remote computer's Docker killed the old in-memory
-    # merge, exit 137): the output is written window by window (WINDOW_PX square), each input read
-    # only over that window. The grid is the one rasterio.merge(..., target_aligned_pixels=True)
-    # gave: the finest input resolution, the union of the extents snapped outwards to whole pixels.
-    # Highest precedence first: the first valid value per pixel is kept ("first").
-    paths = list(reversed(new_files)) + ([existing] if existing else [])
+    from osgeo import gdal  # pylint: disable=import-outside-toplevel  # GDAL's own bindings, in the image
+
+    gdal.UseExceptions()
+    gdal.SetConfigOption("GDAL_CACHEMAX", str(GDAL_CACHE_MB))
+    work_dir = work_dir or output.parent
+    # Lowest precedence first: gdalwarp writes each source over the ones before it.
+    ordered = ([existing] if existing else []) + list(new_files)
     with rasterio.open(existing or new_files[0]) as reference:
         target_crs = reference.crs
-    with rasterio.Env(GDAL_CACHEMAX=GDAL_CACHE_MB), ExitStack() as stack:
-        sources = []
-        for path in paths:
-            ds = stack.enter_context(rasterio.open(path))
+
+    # The grid, from the inputs' metadata only.
+    extents, resolutions = [], []
+    for path in ordered:
+        with rasterio.open(path) as ds:
+            print(f"    Input {path.name}: {path.stat().st_size / 2**20:,.0f} MB, {ds.width} x {ds.height} px, "
+                  f"{ds.dtypes[0]}, no-data {ds.nodata}, {ds.crs}", flush=True)
             if ds.crs != target_crs:
-                # Inputs in another CRS are reprojected on the fly (only the extent is read here).
-                ds = stack.enter_context(WarpedVRT(ds, crs=target_crs, resampling=Resampling.bilinear,
-                                                   dtype="float32", nodata=np.nan, warp_mem_limit=GDAL_CACHE_MB))
-            sources.append(ds)
-        res = resolution or min(min(ds.res) for ds in sources)
-        west = math.floor(min(ds.bounds.left for ds in sources) / res) * res
-        south = math.floor(min(ds.bounds.bottom for ds in sources) / res) * res
-        east = math.ceil(max(ds.bounds.right for ds in sources) / res) * res
-        north = math.ceil(max(ds.bounds.top for ds in sources) / res) * res
-        width, height = int(round((east - west) / res)), int(round((north - south) / res))
-        transform = Affine(res, 0.0, west, 0.0, -res, north)
-        readers = [stack.enter_context(_GridReader(ds, target_crs, transform, width, height)) for ds in sources]
+                with WarpedVRT(ds, crs=target_crs) as vrt:
+                    extents.append(tuple(vrt.bounds))
+                    resolutions.append(min(vrt.res))
+            else:
+                extents.append(tuple(ds.bounds))
+                resolutions.append(min(ds.res))
+    res = resolution or min(resolutions)
+    west = math.floor(min(e[0] for e in extents) / res) * res
+    south = math.floor(min(e[1] for e in extents) / res) * res
+    east = math.ceil(max(e[2] for e in extents) / res) * res
+    north = math.ceil(max(e[3] for e in extents) / res) * res
+    all_on_grid = True
+    for path in ordered:
+        with rasterio.open(path) as ds:
+            all_on_grid = all_on_grid and _on_grid(ds, target_crs, res, west, north)
 
-        output.parent.mkdir(parents=True, exist_ok=True)
-        with rasterio.open(output, "w", height=height, width=width, crs=target_crs, transform=transform,
-                           **GEOTIFF_PROFILE, BIGTIFF="IF_SAFER") as dst:
-            for row in range(0, height, WINDOW_PX):
-                for col in range(0, width, WINDOW_PX):
-                    window = Window(col, row, min(WINDOW_PX, width - col), min(WINDOW_PX, height - row))
-                    block = np.full((int(window.height), int(window.width)), np.nan, dtype="float32")
-                    for reader in readers:
-                        empty = np.isnan(block)
-                        if not empty.any():
-                            break
-                        values = reader.read(window)
-                        if values is not None:
-                            block[empty] = values[empty]
-                    dst.write(block, 1, window=window)
+    # One sequential copy of each input to the local work folder (the inputs may be on a slow bind mount).
+    local = []
+    for index, path in enumerate(ordered):
+        copy = work_dir / f"input_{index}{path.suffix}"
+        print(f"==> Copying {path.name} to the local disk", flush=True)
+        copy_with_progress(path, copy, f"copying {path.name}")
+        local.append(copy)
+
+    width, height = int(round((east - west) / res)), int(round((north - south) / res))
+    print(f"==> Writing {width} x {height} px at {res:g} "
+          f"({'copy, no resampling' if all_on_grid else 'bilinear resampling'})", flush=True)
+
+    def progress(fraction, _message, _data):
+        _report("writing the master DEM", f"{fraction:.0%}")
+        return 1
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    _report("writing the master DEM", "0%")
+    result = gdal.Warp(
+        str(output), [str(path) for path in local],
+        format="GTiff", dstSRS=target_crs.to_wkt(), outputBounds=(west, south, east, north),
+        width=width, height=height, outputType=gdal.GDT_Float32, dstNodata="nan",
+        resampleAlg="near" if all_on_grid else "bilinear", warpMemoryLimit=WARP_MEMORY_MB,
+        multithread=False, callback=progress,  # one warp buffer (two with threads)
+        creationOptions=["TILED=YES", "BLOCKXSIZE=512", "BLOCKYSIZE=512", "COMPRESS=DEFLATE", "BIGTIFF=IF_SAFER"],
+    )
+    if result is None:
+        raise RuntimeError(f"GDAL could not write {output}")
+    result = None  # closes (flushes) the output
+    for path in local:
+        path.unlink()
 
 
-# Side of the square windows the merge works in (a multiple of the 512 px output tiles): about
-# 16 MB per float32 array, so the merge needs a few hundred MB whatever the size of the DEM.
-WINDOW_PX = 2048
-# GDAL's block cache and warp memory, in MB.
-GDAL_CACHE_MB = 256
-
-
-class _GridReader:
+def install_master(merged: pathlib.Path, master: pathlib.Path) -> None:
     """
-    Read a DEM over windows of the output grid, as float32 with NaN where it has no valid value.
-
-    A DEM already on that grid (same CRS and pixel size, pixel corners on it: the usual single-file
-    case) is read directly, values unchanged; any other through a WarpedVRT onto the grid (bilinear),
-    which GDAL computes window by window within GDAL_CACHE_MB.
+    Put a merged DEM in place as the master: copied next to it under a temporary name, then renamed,
+    so an interrupted run never leaves a half-written master DEM. Its sources file is removed first
+    and written only once the run is complete (main); start.sh rebuilds a master without one.
     """
+    master.parent.mkdir(parents=True, exist_ok=True)
+    partial = master.with_name(master.name + ".partial")
+    print(f"==> Copying the master DEM to {master}", flush=True)
+    copy_with_progress(merged, partial, "copying the master DEM back")
+    sources_file(master).unlink(missing_ok=True)
+    os.replace(partial, master)
 
-    def __init__(self, ds, crs: CRS, transform: Affine, width: int, height: int):
-        # An input in another CRS arrives as the WarpedVRT that gave its extent: warp its own dataset.
-        warped = isinstance(ds, WarpedVRT)
-        if warped:
-            ds = ds.src_dataset
-        self.ds = ds
-        res = transform.a
-        col = (ds.transform.c - transform.c) / res
-        row = (transform.f - ds.transform.f) / res
-        on_grid = (not warped and np.allclose(ds.res, (res, res))
-                   and abs(col - round(col)) < 1e-6 and abs(row - round(row)) < 1e-6)
-        self.offset = (int(round(row)), int(round(col))) if on_grid else None
-        self.vrt = None if on_grid else WarpedVRT(ds, crs=crs, transform=transform, width=width,
-                                                  height=height, resampling=Resampling.bilinear, dtype="float32",
-                                                  nodata=np.nan, warp_mem_limit=GDAL_CACHE_MB)
 
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        if self.vrt is not None:
-            self.vrt.close()
-
-    def read(self, window: Window) -> np.ndarray | None:
-        """The DEM over an output window (None when it does not reach it)."""
-        if self.vrt is not None:
-            data = self.vrt.read(1, window=window, masked=True)
-        else:
-            row0, col0 = int(window.row_off) - self.offset[0], int(window.col_off) - self.offset[1]
-            rows, cols = int(window.height), int(window.width)
-            top, left = max(row0, 0), max(col0, 0)
-            bottom, right = min(row0 + rows, self.ds.height), min(col0 + cols, self.ds.width)
-            if bottom <= top or right <= left:
-                return None
-            part = self.ds.read(1, window=Window(left, top, right - left, bottom - top), masked=True)
-            data = np.ma.masked_all((rows, cols), dtype=part.dtype)
-            data[top - row0:bottom - row0, left - col0:right - col0] = part
-        values = data.astype("float32").filled(np.nan)
-        values[~np.isfinite(values)] = np.nan
-        return values
+def remove_stale(master: pathlib.Path) -> None:
+    """Delete the temporary master a killed earlier run may have left."""
+    partial = master.with_name(master.name + ".partial")
+    if partial.exists():
+        print(f"    Removing {partial.name}, left by an interrupted run", flush=True)
+        partial.unlink()
 
 
 def to_terrain_input(merged: pathlib.Path, output: pathlib.Path, height_offset: float) -> None:
@@ -287,10 +351,15 @@ def main(argv: List[str] | None = None) -> None:
     if existing and sources_file(MASTER_DEM).is_file():
         previous_sources = json.loads(sources_file(MASTER_DEM).read_text(encoding="utf-8"))
 
+    start_heartbeat()
+    remove_stale(MASTER_DEM)
+    # The work folder is on the local disk of the computer (or container) running this, not the
+    # (possibly bind-mounted, slow) project folder.
     with tempfile.TemporaryDirectory() as work_dir:
         merged = pathlib.Path(work_dir) / "dem_merged.tif"
-        print(f"==> Merging {len(new_files)} file(s)" + (f" into {existing}" if existing else " (new terrain)"))
-        merge_dems(new_files, merged, existing, args.resolution)
+        print(f"==> Merging {len(new_files)} file(s)" + (f" into {existing}" if existing else " (new terrain)"),
+              flush=True)
+        merge_dems(new_files, merged, existing, args.resolution, work_dir=pathlib.Path(work_dir))
         MASTER_DEM.parent.mkdir(parents=True, exist_ok=True)
         if args.legacy_tiles:
             terrain_input = pathlib.Path(work_dir) / "dem_4326.tif"
@@ -299,14 +368,14 @@ def main(argv: List[str] | None = None) -> None:
             print("==> Tiling (legacy terrain)")
             subprocess.run([find_bash(), BUILD_TERRAIN.as_posix(), terrain_input.as_posix(), "--volume", args.volume],
                            check=True)
-            shutil.move(merged, MASTER_DEM)
+            install_master(merged, MASTER_DEM)
         else:
             # build_lidar_terrain.sh reads the master DEM: put the new one in place, and the previous
             # one back if tiling fails.
             backup = pathlib.Path(work_dir) / "previous_master.tif"
-            if MASTER_DEM.is_file():
+            if MASTER_DEM.is_file() and not args.no_tiles:
                 shutil.copy2(MASTER_DEM, backup)
-            shutil.move(merged, MASTER_DEM)
+            install_master(merged, MASTER_DEM)
             if not args.no_tiles:
                 print("==> Tiling (3D terrain with the EGM2008 geoid)")
                 try:
@@ -323,7 +392,7 @@ def main(argv: List[str] | None = None) -> None:
     sources = [str(path) for path in reversed(recorded)] + previous_sources
     sources_file(MASTER_DEM).write_text(json.dumps(sources, indent=2) + "\n", encoding="utf-8")
     camera = set_home_camera(MASTER_DEM, CATALOG)
-    print(f"==> Master DEM saved to {MASTER_DEM}")
+    print(f"==> Master DEM saved to {MASTER_DEM} ({MASTER_DEM.stat().st_size / 2**20:,.0f} MB, {_elapsed()})")
     print(f"==> Home camera set to {camera} in {CATALOG}")
     print("    Rebuild the map to pick it up: docker compose up -d --build terria_map "
           "(with docker-compose-dev.yml a hard refresh is enough)")

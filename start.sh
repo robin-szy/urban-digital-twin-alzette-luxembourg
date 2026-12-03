@@ -114,6 +114,7 @@ exit_hint() {
     137) echo "Exit 137: the process was killed, usually because Docker ran out of memory. Give Docker more memory" \
            "(Docker Desktop > Settings > Resources; with WSL2 set memory=8GB or more under [wsl2] in" \
            "%UserProfile%\\.wslconfig, then run 'wsl --shutdown' and restart Docker Desktop)." ;;
+    124) echo "Exit 124: it ran longer than its time limit (see the message above)." ;;
     130|143) echo "Exit $1: interrupted." ;;
     *) echo "The output above shows what failed." ;;
   esac
@@ -467,6 +468,13 @@ generate() {
   stage_model_inputs
 
   { [[ $FORCE == 1 ]] || newer "$RAW_DEM" "$MASTER_DEM"; } && need_dem=1
+  # prepare_dem.py writes dem_merged.sources.json only once the master DEM is complete: without it
+  # (or older than the DEM), the master was left by an interrupted run and is rebuilt.
+  local master_sources="${MASTER_DEM%.tif}.sources.json"
+  if [[ $need_dem == 0 && -f "$MASTER_DEM" ]] && [[ ! -f "$master_sources" || "$MASTER_DEM" -nt "$master_sources" ]]; then
+    info "The master DEM looks incomplete (left by an interrupted run): rebuilding it"
+    need_dem=1
+  fi
   { [[ $need_dem == 1 || ! -f "$LIDAR_DIR/terrain/layer.json" || ! -f "$LIDAR_DIR/build.stamp" ]] ||
     newer "$MASTER_DEM" "$LIDAR_DIR/build.stamp"; } && need_tiles=1
   { [[ $FORCE == 1 || $need_dem == 1 ]] || newer "$MASTER_DEM" "$REM_DIR/rem.json"; } && need_rem=1
