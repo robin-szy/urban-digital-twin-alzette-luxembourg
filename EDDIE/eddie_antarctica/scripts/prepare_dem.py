@@ -11,8 +11,8 @@ other step of a fresh setup.
                    and all of them win over what is already in the master DEM.
   --new            Discard the master DEM and build the terrain from only these files.
   --resolution     Pixel size of the merged DEM, in the master's CRS units (metres for LUREF).
-                   Defaults to the finest input. The whole mosaic is held in memory, so use e.g. 5
-                   for a country-wide lidar DEM (0.5 m pixels would need ~140 GB of RAM).
+                   Defaults to the finest input. The merge works window by window (a few hundred MB
+                   of memory whatever the size), so this only sets the output's detail and file size.
   --no-tiles       Only save the master DEM and home camera; build the 3D tiles afterwards with
                    scripts/build_lidar_terrain.sh.
   --legacy-tiles   Build the earlier terrain tiles instead (scripts/build_terrain.sh: a fixed height
@@ -41,6 +41,7 @@ offset and gap fill are re-applied from clean data on every run.
 import argparse
 from contextlib import ExitStack
 import json
+import math
 import os
 import pathlib
 import shutil
@@ -50,9 +51,10 @@ from typing import List, Sequence
 
 import numpy as np
 import rasterio
+from affine import Affine
 from rasterio.crs import CRS
-from rasterio.merge import merge
 from rasterio.vrt import WarpedVRT
+from rasterio.windows import Window
 from rasterio.warp import Resampling, calculate_default_transform, reproject, transform_bounds
 
 PROJECT_DIR = pathlib.Path(__file__).resolve().parent.parent
@@ -86,28 +88,106 @@ def merge_dems(new_files: Sequence[pathlib.Path], output: pathlib.Path,
         A previously merged DEM. It has the lowest precedence, and its CRS is kept.
     resolution : float | None
         Pixel size of the output, in the units of its CRS. Defaults to the finest input resolution.
-        The mosaic is held in memory at this size, so coarsen it for large inputs.
     """
-    # rasterio's "first" method keeps the first valid value per pixel, so list highest precedence first.
+    # Never held in memory as a whole (2026-12-03: the remote computer's Docker killed the old in-memory
+    # merge, exit 137): the output is written window by window (WINDOW_PX square), each input read
+    # only over that window. The grid is the one rasterio.merge(..., target_aligned_pixels=True)
+    # gave: the finest input resolution, the union of the extents snapped outwards to whole pixels.
+    # Highest precedence first: the first valid value per pixel is kept ("first").
     paths = list(reversed(new_files)) + ([existing] if existing else [])
     with rasterio.open(existing or new_files[0]) as reference:
         target_crs = reference.crs
-    with ExitStack() as stack:
-        aligned = []
+    with rasterio.Env(GDAL_CACHEMAX=GDAL_CACHE_MB), ExitStack() as stack:
+        sources = []
         for path in paths:
             ds = stack.enter_context(rasterio.open(path))
             if ds.crs != target_crs:
-                # merge() needs a single CRS, so inputs in another CRS are reprojected on the fly.
+                # Inputs in another CRS are reprojected on the fly (only the extent is read here).
                 ds = stack.enter_context(WarpedVRT(ds, crs=target_crs, resampling=Resampling.bilinear,
-                                                   dtype="float32", nodata=np.nan))
-            aligned.append(ds)
-        res = resolution or min(min(ds.res) for ds in aligned)
-        mosaic, transform = merge(aligned, res=res, nodata=np.nan, dtype="float32", indexes=[1],
-                                  method="first", resampling=Resampling.bilinear, target_aligned_pixels=True)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with rasterio.open(output, "w", height=mosaic.shape[1], width=mosaic.shape[2], crs=target_crs,
-                       transform=transform, **GEOTIFF_PROFILE) as dst:
-        dst.write(mosaic)
+                                                   dtype="float32", nodata=np.nan, warp_mem_limit=GDAL_CACHE_MB))
+            sources.append(ds)
+        res = resolution or min(min(ds.res) for ds in sources)
+        west = math.floor(min(ds.bounds.left for ds in sources) / res) * res
+        south = math.floor(min(ds.bounds.bottom for ds in sources) / res) * res
+        east = math.ceil(max(ds.bounds.right for ds in sources) / res) * res
+        north = math.ceil(max(ds.bounds.top for ds in sources) / res) * res
+        width, height = int(round((east - west) / res)), int(round((north - south) / res))
+        transform = Affine(res, 0.0, west, 0.0, -res, north)
+        readers = [stack.enter_context(_GridReader(ds, target_crs, transform, width, height)) for ds in sources]
+
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with rasterio.open(output, "w", height=height, width=width, crs=target_crs, transform=transform,
+                           **GEOTIFF_PROFILE, BIGTIFF="IF_SAFER") as dst:
+            for row in range(0, height, WINDOW_PX):
+                for col in range(0, width, WINDOW_PX):
+                    window = Window(col, row, min(WINDOW_PX, width - col), min(WINDOW_PX, height - row))
+                    block = np.full((int(window.height), int(window.width)), np.nan, dtype="float32")
+                    for reader in readers:
+                        empty = np.isnan(block)
+                        if not empty.any():
+                            break
+                        values = reader.read(window)
+                        if values is not None:
+                            block[empty] = values[empty]
+                    dst.write(block, 1, window=window)
+
+
+# Side of the square windows the merge works in (a multiple of the 512 px output tiles): about
+# 16 MB per float32 array, so the merge needs a few hundred MB whatever the size of the DEM.
+WINDOW_PX = 2048
+# GDAL's block cache and warp memory, in MB.
+GDAL_CACHE_MB = 256
+
+
+class _GridReader:
+    """
+    Read a DEM over windows of the output grid, as float32 with NaN where it has no valid value.
+
+    A DEM already on that grid (same CRS and pixel size, pixel corners on it: the usual single-file
+    case) is read directly, values unchanged; any other through a WarpedVRT onto the grid (bilinear),
+    which GDAL computes window by window within GDAL_CACHE_MB.
+    """
+
+    def __init__(self, ds, crs: CRS, transform: Affine, width: int, height: int):
+        # An input in another CRS arrives as the WarpedVRT that gave its extent: warp its own dataset.
+        warped = isinstance(ds, WarpedVRT)
+        if warped:
+            ds = ds.src_dataset
+        self.ds = ds
+        res = transform.a
+        col = (ds.transform.c - transform.c) / res
+        row = (transform.f - ds.transform.f) / res
+        on_grid = (not warped and np.allclose(ds.res, (res, res))
+                   and abs(col - round(col)) < 1e-6 and abs(row - round(row)) < 1e-6)
+        self.offset = (int(round(row)), int(round(col))) if on_grid else None
+        self.vrt = None if on_grid else WarpedVRT(ds, crs=crs, transform=transform, width=width,
+                                                  height=height, resampling=Resampling.bilinear, dtype="float32",
+                                                  nodata=np.nan, warp_mem_limit=GDAL_CACHE_MB)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        if self.vrt is not None:
+            self.vrt.close()
+
+    def read(self, window: Window) -> np.ndarray | None:
+        """The DEM over an output window (None when it does not reach it)."""
+        if self.vrt is not None:
+            data = self.vrt.read(1, window=window, masked=True)
+        else:
+            row0, col0 = int(window.row_off) - self.offset[0], int(window.col_off) - self.offset[1]
+            rows, cols = int(window.height), int(window.width)
+            top, left = max(row0, 0), max(col0, 0)
+            bottom, right = min(row0 + rows, self.ds.height), min(col0 + cols, self.ds.width)
+            if bottom <= top or right <= left:
+                return None
+            part = self.ds.read(1, window=Window(left, top, right - left, bottom - top), masked=True)
+            data = np.ma.masked_all((rows, cols), dtype=part.dtype)
+            data[top - row0:bottom - row0, left - col0:right - col0] = part
+        values = data.astype("float32").filled(np.nan)
+        values[~np.isfinite(values)] = np.nan
+        return values
 
 
 def to_terrain_input(merged: pathlib.Path, output: pathlib.Path, height_offset: float) -> None:

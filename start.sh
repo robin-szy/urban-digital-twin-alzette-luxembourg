@@ -216,6 +216,31 @@ check_docker() {
   docker info > /dev/null 2>&1 ||
     fail "The Docker daemon is not running." "Start Docker Desktop (or 'sudo systemctl start docker' on Linux), wait until it is ready, and run this again."
   info "Docker Compose $version, daemon running"
+  check_docker_memory
+}
+
+# Memory Docker should have for the whole stack and the terrain generation (GB).
+DOCKER_MEMORY_MIN_GB=8
+
+check_docker_memory() {
+  # Docker's memory (MemTotal of docker info: the WSL2 VM on Windows), with how to raise it when low.
+  local bytes tenths
+  bytes=$(docker info --format '{{.MemTotal}}' 2> /dev/null | tr -d '\r[:space:]') || bytes=""
+  [[ "$bytes" =~ ^[0-9]+$ ]] || { warn "Could not read Docker's memory (docker info)."; return 0; }
+  tenths=$(( bytes * 10 / 1024 / 1024 / 1024 ))
+  info "Docker has $(( tenths / 10 )).$(( tenths % 10 )) GB of memory"
+  # A machine "with 8 GB" reports a little less (7.6-7.8 GB): allow for that.
+  if (( tenths < DOCKER_MEMORY_MIN_GB * 10 - 5 )); then
+    if [[ "$SELF" == "./start.sh" ]] && [[ "$(uname -s)" != MINGW* ]]; then
+      warn "Docker has less than ${DOCKER_MEMORY_MIN_GB} GB of memory: services may be killed (exit 137)." \
+        "Give it more in Docker Desktop > Settings > Resources (or run on a computer with more RAM)."
+    else
+      warn "Docker has less than ${DOCKER_MEMORY_MIN_GB} GB of memory: services may be killed (exit 137). With WSL2," \
+        "create or edit ${USERPROFILE:-%UserProfile%}\\.wslconfig with the lines" \
+        "'[wsl2]' and 'memory=${DOCKER_MEMORY_MIN_GB}GB' (at most about 3/4 of the computer's RAM), then run" \
+        "'wsl --shutdown' in PowerShell, restart Docker Desktop and run $SELF again."
+    fi
+  fi
 }
 
 edit_env_hint() {
