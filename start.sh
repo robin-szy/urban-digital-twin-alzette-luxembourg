@@ -495,7 +495,7 @@ generate() {
     info "Master DEM up to date"
   fi
   if [[ $need_tiles == 1 ]]; then
-    info "3D terrain tiles: dem_merged.tif -> data/terrain/lidar_egm2008/ (several minutes the first time)"
+    info "3D terrain tiles: dem_merged.tif -> data/terrain/lidar_egm2008/ (hours for the national 0.5 m DEM; an interrupted build resumes)"
     local status=0
     BACKEND_IMAGE="$BACKEND_IMAGE" bash "$EDDIE_DIR/scripts/build_lidar_terrain.sh" --force || status=$?
     [[ $status == 0 ]] || fail "The 3D terrain tiles could not be built (scripts/build_lidar_terrain.sh, exit $status)." \
