@@ -5,8 +5,9 @@ The AOI module takes its "watersheds_gauged" area from the file named by
 which now holds the river's own sub-catchments from the national layer einzugsgebiete.gpkg);
 without it, it uses a 5 km band around the reach and marks the result "degraded". This file
 gives it the gauge sub-catchments, from the same table the weather module computes with, so the
-AOI and the weather use the same areas. "precipitation" is bound to "watersheds_gauged"
-(eddie_aoi.resolver.BINDINGS); to use the finer river sub-catchments, bind it to "watersheds".
+AOI and the weather use the same areas. Since 2026-12-02 "precipitation" is bound to
+"watersheds" (the official layer, as the buildings; eddie_aoi.resolver.BINDINGS); the gauge
+sections stay a variant the AOI builds per reach, for the river model.
 
 Run inside the worker, then copy the file next to the other source layers:
 

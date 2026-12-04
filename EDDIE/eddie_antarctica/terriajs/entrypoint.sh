@@ -45,11 +45,11 @@ fi
 if ! grep -q "water-level-control.js" wwwroot/index.html
 then
   sed -i \
-    's#</body>#<script src="/water-level-control.js?v=43"></script></body>#' \
+    's#</body>#<script src="/water-level-control.js?v=44"></script></body>#' \
     wwwroot/index.html
 fi
 # Refresh the query version when this page already contains an older injection.
-sed -i 's#src="/water-level-control.js?v=[^"]*"#src="/water-level-control.js?v=43"#g' wwwroot/index.html
+sed -i 's#src="/water-level-control.js?v=[^"]*"#src="/water-level-control.js?v=44"#g' wwwroot/index.html
 # Inject the mode selection (entry screen, Casual / In-depth switch) and the Casual mode panel.
 for SCRIPT in twin-mode.js casual-ui.js
 do
@@ -71,8 +71,8 @@ fi
 # Falling rain over the 3D map (eddie_weather): its own script, after the water-level control.
 if ! grep -q 'src="/weather-rain3d.js' wwwroot/index.html
 then
-  sed -i 's#</body>#<script src="/weather-rain3d.js?v=8"></script></body>#' wwwroot/index.html
+  sed -i 's#</body>#<script src="/weather-rain3d.js?v=10"></script></body>#' wwwroot/index.html
 fi
-sed -i 's#src="/weather-rain3d.js?v=[^"]*"#src="/weather-rain3d.js?v=8"#g' wwwroot/index.html
+sed -i 's#src="/weather-rain3d.js?v=[^"]*"#src="/weather-rain3d.js?v=10"#g' wwwroot/index.html
 # Run original terria startup command
 node ./node_modules/terriajs-server/lib/app.js --config-file serverconfig.json

@@ -169,7 +169,8 @@ def test_the_layers_are_published_with_a_time_dimension_and_colours_then_kept_up
     fake = FakeGeoServer()
     first = geoserver.publish(fake, "http://gs/rest", ("admin", "pw"), "db PostGIS")
     assert first == {"eddie_weather_rain_map": "created", "eddie_weather_rain_areas": "created",
-                     db.RAIN_MAP_VIEW: "created", db.RAIN_AREAS_VIEW: "created"}
+                     db.RAIN_MAP_VIEW: "created", db.RAIN_AREAS_VIEW: "created",
+                     db.RAIN_MAP_AOI_VIEW: "created", db.RAIN_AREAS_AOI_VIEW: "created"}
     created = [data for method, url, data in fake.calls if method == "POST" and "featuretypes" in url]
     assert all("db%20PostGIS" in url for method, url, _ in fake.calls if "featuretypes" in url)
     for body in created:
@@ -243,12 +244,16 @@ def test_the_aoi_gets_the_latest_measured_rain_over_its_area(conn, places):
     latest = db.last_station_time(conn)
     assert report["status"] == "success" and report["timestamp"] == latest.isoformat()
     cells = pd.DataFrame(conn.execute(sa.select(db.grid_cells_table)).mappings().all())
-    inside = cells[(cells["lon"] > 6.0) & (cells["lon"] < 6.15) & (cells["lat"] > 49.5) & (cells["lat"] < 49.6)]
+    # Every cell reaching into the area, weighted by its part inside it (2026-12-02).
+    inside = cells[(cells["east"] > 6.0) & (cells["west"] < 6.15) & (cells["north"] > 49.5) & (cells["south"] < 49.6)]
     assert report["cells"] == len(inside) > 0
+    share = {r.cell_id: box(r.west, r.south, r.east, r.north).intersection(area).area
+             / box(r.west, r.south, r.east, r.north).area for r in inside.itertuples()}
     values = db.read_grid_values(conn, latest, latest + pd.Timedelta(hours=1))
     mine = values[values["cell_id"].isin(set(inside["cell_id"]))]
     assert report["cells_with_value"] == len(mine)
-    assert report["mean_mm"] == pytest.approx(round(mine["rain_mm"].mean(), 2))
+    weights = mine["cell_id"].map(share)
+    assert report["mean_mm"] == pytest.approx(round((mine["rain_mm"] * weights).sum() / weights.sum(), 2))
     # An older hour the map no longer holds is drawn on demand.
     old = latest - pd.Timedelta(days=10)
     db.delete_grid_hours(conn, latest)
@@ -330,7 +335,7 @@ def test_hours_the_stations_do_not_cover_fall_from_the_model_rain_of_each_sub_ca
     pipeline.fetch_archive(conn, places, dt.date(2024, 10, 9), dt.date(2024, 10, 11), fetch=FakeOpenMeteo(), today=TODAY)
     start, end = pipeline.local_day("2024-10-10")
     report = pipeline.rain_cells(conn, places, start, end)
-    assert report["status"] == "model" and report["hours_by_source"] == {"stations": 0, "model": 24, "none": 0}
+    assert report["status"] == "model" and report["hours_by_source"] == {"stations": 0, "model": 24, "none": 0, "forecast": 0}
     assert report["cells"]["lon"], "the cells are drawn from the sub-catchments when none are stored"
     cells = pd.DataFrame(conn.execute(sa.select(db.grid_cells_table).order_by(db.grid_cells_table.c.cell_id))
                          .mappings().all())
@@ -377,14 +382,58 @@ def test_a_section_shows_its_sub_catchments_and_everything_upstream(conn, places
 
 
 def test_the_falling_rain_keeps_only_the_cells_of_the_area(conn, places):
+    # 2026-12-02: the rain is shown only inside the AOI (official watersheds + 500 m along the river):
+    # here a narrow band across the basin, which cuts most of its cells.
+    from shapely.geometry import LineString  # pylint: disable=import-outside-toplevel
     from weather_fakes import TODAY, FakeOpenMeteo  # pylint: disable=import-outside-toplevel
     pipeline.fetch_archive(conn, places, dt.date(2024, 10, 9), dt.date(2024, 10, 11), fetch=FakeOpenMeteo(), today=TODAY)
     start, end = pipeline.local_day("2024-10-10")
     whole = pipeline.rain_cells(conn, places, start, end)
-    upstream = pipeline.rain_cells(conn, places, start, end, area=["alzette-sub-1", "alzette-sub-2"])
-    cells = pd.DataFrame(conn.execute(sa.select(db.grid_cells_table)).mappings().all())
-    mine = cells[cells["place_id"].isin(["alzette-sub-1", "alzette-sub-2"])]
-    assert len(upstream["cells"]["lon"]) == len(mine) < len(whole["cells"]["lon"])
-    assert set(upstream["cells"]["lon"]) <= set(round(float(v), 5) for v in mine["lon"])
-    for hour in upstream["hours"]:
-        assert all(0 <= i < len(mine) for i in hour["i"])
+    band = LineString([(6.02, 49.50), (6.12, 49.62), (6.20, 49.70)]).buffer(0.006)
+    cut = pipeline.area_parts(conn, band)
+    cells = db.read_area_parts(conn, "none", "cell")
+    assert cells.empty
+    db.write_area(conn, {"area_key": "k1", "reach_id": "r", "variant_key": "watersheds_500",
+                         "area_km2": cut["area_km2"], "geojson": {"type": "Point", "coordinates": [6, 49]}}, cut["parts"])
+    assert db.has_area(conn, "k1") and not db.has_area(conn, "k2")
+    parts = db.read_area_parts(conn, "k1", "cell")
+    assert len(parts) == cut["cells"] > 0
+    # The parts add up to the area (the cells cover the band; it lies inside the basin here).
+    assert parts["area_km2"].sum() == pytest.approx(cut["area_km2"], rel=0.02)
+    assert ((parts["share"] > 0) & (parts["share"] <= 1)).all() and (parts["share"] < 1).any()
+    places_cut = db.read_area_parts(conn, "k1", "place")
+    assert places_cut["area_km2"].sum() == pytest.approx(cut["area_km2"], rel=0.02)
+
+    shown = pipeline.rain_cells(conn, places, start, end, area=parts)
+    assert len(shown["cells"]["lon"]) == len(parts) < len(whole["cells"]["lon"])
+    assert len(shown["cells"]["share"]) == len(parts)
+    partial = [i for i, share in enumerate(shown["cells"]["share"]) if share < pipeline.FULL_SHARE]
+    assert sorted(int(i) for i in shown["cells"]["parts"]) == partial
+    ring = shown["cells"]["parts"][str(partial[0])][0][0]
+    assert ring[0] == ring[-1] and len(ring) >= 4, "a closed ring of [lon, lat]"
+    for hour in shown["hours"]:
+        assert all(0 <= i < len(parts) for i in hour["i"])
+    # Model hours: each cell keeps the rain of its own sub-catchment.
+    by_cell = dict(zip(parts["part_id"], parts["place_id"]))
+    assert set(by_cell.values()) <= set(places.names)
+
+
+def test_an_area_outside_the_basin_has_no_parts(conn, places):
+    assert pipeline.area_parts(conn, box(7.0, 49.0, 7.1, 49.1))["cells"] == 0
+
+
+
+def test_hours_still_to_come_are_the_forecast(conn, places):
+    # 2026-12-03: a date in the next days shows the stored forecast, labelled as such.
+    from weather_fakes import FakeOpenMeteo  # pylint: disable=import-outside-toplevel
+    now = pd.Timestamp("2026-11-20 10:00", tz="UTC")
+    pipeline.update_forecast(conn, places, fetch=FakeOpenMeteo(now=now), now=now)
+    start = pd.Timestamp("2026-11-20 00:00", tz="UTC")
+    shown = pipeline.rain_cells(conn, places, start, start + pd.Timedelta(hours=24), now=now)
+    model = [h for h in shown["hours"] if h["source"] == "model"]
+    assert model, "the day has the forecast's rain per sub-catchment"
+    assert all(h.get("forecast") is True for h in model if pd.Timestamp(h["time"]) >= now)
+    assert not any(h.get("forecast") for h in model if pd.Timestamp(h["time"]) < now)
+    assert shown["hours_by_source"]["forecast"] == 14
+    later = pipeline.rain_cells(conn, places, start + pd.Timedelta(days=3), start + pd.Timedelta(days=4), now=now)
+    assert later["status"] == "model" and all(h["forecast"] for h in later["hours"] if h["source"] == "model")

@@ -77,10 +77,12 @@ BINDINGS: dict[str, Binding] = {
     "flood_costs": Binding("hq_extreme"),
     # Replaces AOI_STATION_TOLERANCE_M = 1000.0 in eddie_water_level (task 10.2).
     "water_gauges": Binding("buffer", {"d": 1000.0}),
-    # Lagloire's gauge sections, which "watersheds" was until 2026-12-02: his rain area
-    # is unchanged. To use the river's own sub-catchments instead: Binding("watersheds").
-    # Degrades to a 5 km buffer when the layer is absent.
-    "precipitation": Binding("watersheds_gauged"),
+    # Lagloire, 2026-12-02: the rain is shown in the SAME area as the buildings (the official
+    # watersheds along the reach + 500 m along the river), as the teacher asked: one area for
+    # every module, the official layer, and nothing upstream (which reaches into France). Was
+    # Binding("watersheds_gauged"), his gauge sections; that variant is still built and is what
+    # the river model would use. Degrades to a 5 km buffer when the layer is absent.
+    "precipitation": Binding("watersheds", {"river_band_m": 500.0}),
     # Not a computing module: water-level-control.js clips the drawn water to the
     # 500 m corridor (variant key corridor_500). Bound here so it is still built for
     # every reach now that no module computes over it (2026-12-02).

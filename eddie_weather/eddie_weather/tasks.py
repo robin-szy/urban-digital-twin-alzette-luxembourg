@@ -155,6 +155,18 @@ def backfill(first_year: int = 1950, max_chunks: int = 1) -> dict:
         return {"status": "success", **report}
 
 
+@app.task(name="eddie_weather.tasks.update_climate", soft_time_limit=3600, time_limit=3700)
+def update_climate(max_chunks: Optional[int] = None) -> dict:
+    """The climate around 2050 (2026-12-03, eddie_weather.climate): the parts not stored yet,
+    once; afterwards a run only checks. Its own lock: the rain updates never wait for it."""
+    from eddie_weather import climate  # pylint: disable=import-outside-toplevel
+
+    with _locked("climate") as conn:
+        if conn is None:
+            return _skipped("climate update")
+        return climate.update(conn, budget=BUDGET, checkpoint=conn.commit, max_chunks=max_chunks)
+
+
 @app.task(name="eddie_weather.tasks.update_stations", soft_time_limit=1800, time_limit=1900)
 def update_stations(mode: str = "live") -> dict:
     """Measured rain from the ASTA stations: ``live`` (latest hours), ``recent`` (3 days, for
@@ -242,19 +254,70 @@ def publish_layers() -> dict:
 AOI_DATASET = "precipitation"
 
 
-def _aoi_area_lonlat():
-    """The current reach's precipitation area from Robin's AOI module, in lon/lat, with its scope."""
-    from eddie_aoi.db import get_engine as aoi_engine  # pylint: disable=import-outside-toplevel
-    from eddie_base_data.query import resolve_aoi  # pylint: disable=import-outside-toplevel
+def _to_lonlat(geometry):
     import numpy as np  # pylint: disable=import-outside-toplevel
     import shapely  # pylint: disable=import-outside-toplevel
     from pyproj import Transformer  # pylint: disable=import-outside-toplevel
 
-    with aoi_engine().connect() as conn:
-        scope = resolve_aoi(conn, AOI_DATASET)
-        conn.commit()  # the area may just have been built and cached
     to_lonlat = Transformer.from_crs(2169, 4326, always_xy=True)
-    return shapely.transform(scope.geometry, lambda xy: np.column_stack(to_lonlat.transform(xy[:, 0], xy[:, 1]))), scope
+    return shapely.transform(geometry, lambda xy: np.column_stack(to_lonlat.transform(xy[:, 0], xy[:, 1])))
+
+
+# Seconds a map request waits for a lock of the AOI module's tables before it gives up.
+AOI_LOCK_TIMEOUT = "3s"
+
+
+def _aoi_area_lonlat():
+    """The current reach's precipitation area from Robin's AOI module, in lon/lat, with its scope.
+
+    2026-12-02: read without writing when the area is already built. Resolving marks the area
+    as used (an UPDATE of its row), and since precipitation shares its area with the buildings,
+    a map request waited for the worker's recompute of a new reach to finish (5 to 9 minutes
+    measured on the twin) before it could do so. A plain read never waits. Only an area not
+    built yet is resolved (which builds it), and then without waiting more than a few seconds
+    for a lock.
+    """
+    from eddie_aoi.db import get_engine as aoi_engine  # pylint: disable=import-outside-toplevel
+
+    with aoi_engine().connect() as conn:
+        scope = _read_built_area(conn)
+        if scope is None:
+            from eddie_base_data.query import resolve_aoi  # pylint: disable=import-outside-toplevel
+
+            if conn.engine.dialect.name == "postgresql":
+                conn.exec_driver_sql(f"SET lock_timeout = '{AOI_LOCK_TIMEOUT}'")
+            try:
+                scope = resolve_aoi(conn, AOI_DATASET)
+                conn.commit()  # the area may just have been built and cached
+            finally:
+                if conn.engine.dialect.name == "postgresql":
+                    conn.rollback()
+                    conn.exec_driver_sql("SET lock_timeout = 0")
+    return _to_lonlat(scope.geometry), scope
+
+
+def _read_built_area(conn):
+    """The current reach's precipitation area as the AOI module stored it, read only; None when
+    it is not built yet (or the module's tables are not there)."""
+    from types import SimpleNamespace  # pylint: disable=import-outside-toplevel
+
+    try:
+        from eddie_aoi.current import current_reach  # pylint: disable=import-outside-toplevel
+        from eddie_aoi.resolver import binding_for  # pylint: disable=import-outside-toplevel
+        from eddie_aoi.variant_store import read_variant  # pylint: disable=import-outside-toplevel
+
+        reach_id = current_reach(conn).reach_id
+        key = binding_for(AOI_DATASET).key
+        cached = read_variant(conn, reach_id, key)
+    except Exception as error:  # pylint: disable=broad-except  # resolve() says what is wrong
+        log.debug("eddie_weather: no stored AOI area to read (%s)", error)
+        conn.rollback()
+        return None
+    conn.rollback()  # nothing written: end the read
+    if cached is None:
+        return None
+    return SimpleNamespace(reach_id=cached.reach_id, variant_key=cached.variant_key, geometry=cached.geometry,
+                           degraded=bool(cached.degraded), degraded_reason=cached.degraded_reason)
 
 
 @app.task(name="eddie_weather.tasks.derive_precipitation")
@@ -300,9 +363,17 @@ def catch_up_on_startup(sender, **_kwargs) -> None:
         return
     (catch_up.si() | update_stations.si("auto") | rebuild_best.si() | update_forecast.si() | update_flow.si()).apply_async()
     publish_layers.delay()  # on its own: a GeoServer not up yet must not stop the chain
+    update_climate.apply_async(countdown=120)  # 2026-12-03: once, after the catch-up has its calls
 
 
 app.conf.beat_schedule.update({
+    # 2026-12-03: the climate around 2050, fetched once; the daily run goes on where the call
+    # budget stopped it, and only checks afterwards.
+    "eddie-weather-climate-daily": {
+        "task": "eddie_weather.tasks.update_climate",
+        "schedule": crontab(hour=4, minute=25),
+        "options": {"expires": 7200},
+    },
     "eddie-weather-forecast-hourly": {
         "task": "eddie_weather.tasks.update_forecast",
         "schedule": crontab(minute=20),
@@ -319,11 +390,16 @@ app.conf.beat_schedule.update({
         "kwargs": {"max_chunks": 1},
         "options": {"expires": 1800},
     },
-    "eddie-weather-stations-live-hourly": {
+    # 2026-12-02: every 15 minutes (was hourly at :10). The live service gives only the newest
+    # hour and the hourly archive is about a day behind, so one missed request (a restart, the
+    # service not answering) left an hour empty until the next morning; now the next request,
+    # 15 minutes later, still gets it, and a new hour is shown soon after ASTA publishes it.
+    # Each value is still one hour of rain: the stations give hourly totals.
+    "eddie-weather-stations-live-15min": {
         "task": "eddie_weather.tasks.update_stations",
-        "schedule": crontab(minute=10),
+        "schedule": crontab(minute="5,20,35,50"),
         "kwargs": {"mode": "live"},
-        "options": {"expires": 1800},
+        "options": {"expires": 600},
     },
     "eddie-weather-stations-recent-daily": {
         "task": "eddie_weather.tasks.update_stations",

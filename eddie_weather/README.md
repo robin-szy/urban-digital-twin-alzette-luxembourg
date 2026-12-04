@@ -88,6 +88,8 @@ heavy 10, extreme 50; WMO-No. 8) come from the code, not from settings made by h
 |---|---|---|
 | `weather:weather_rain_map` | measured rain per 1 km cell (stations, IDW), with `stations_used` | last 7 days, and the days asked for |
 | `weather:weather_rain_areas` | the twin's rain per sub-catchment (`rain_best`), with its `quality` and `source` | 2002 to 7 days ahead |
+| `weather:weather_rain_map_aoi` | the 1 km map cut to an area of interest (filter `area_key`) | as the map |
+| `weather:weather_rain_areas_aoi` | the sub-catchments' rain cut to an area of interest (filter `area_key`) | as the areas |
 
 `GET /weather/terria/rain/<date>.json` is a Terria init file for one Luxembourg day with both
 layers on the timeline (the map only if stations measured that day). To look at a day, open the
@@ -112,13 +114,43 @@ true to that day. `prepare_rain_period(days)` tells eddie_water_level's replay o
 period (up to 31 days) which days have the 1 km map and which only the model rain; the replay then
 shows `weather:weather_rain_areas` for the latter, named "model".
 
-**Where the rain is shown.** By default the rain (2D layers and falling drops) is shown for the
-current AOI section and everything upstream of it: the sub-catchments the section's watersheds
-cover (Robin's AOI "precipitation" area) plus all sub-catchments above them, i.e. the rain that
-can reach the river at the section. "Whole basin" shows all of it, to compare. The choice is made
-in the Rain panel, kept in `weather_settings` for every viewer, and read by
-`GET /weather/rain-area.json` (POST `{"mode": "upstream" | "basin"}` sets it). The 2D layers get a
-CQL filter on `place_id`; without an AOI section the whole basin is shown, and the answer says why.
+**The forecast (2026-12-03).** The days to come can be replayed like past days, up to the end of
+the stored forecast (DWD ICON via Open-Meteo, about 7 days ahead; "Forecast: next 7 days" in the
+Data replay panel). Their rain is one value per sub-catchment, as the model rain, and is labelled
+"forecast, not measured" on the map, in the falling rain (``forecast: true`` per hour in
+`cells.json`) and in the replay's item name. A day past the forecast is refused with how far the
+forecast reaches. There is no river forecast.
+
+**The climate around 2050 (2026-12-03, `climate.py`).** How much wetter or drier, and warmer, the
+seasons get - averages of many years, not any day's weather. Source: the Open-Meteo Climate API,
+seven CMIP6 HighResMIP models, a high-emission scenario (close to RCP8.5), downscaled to 10 km and
+bias-corrected with ERA5-Land by Open-Meteo, at one point (the basin's centre: the models' cells
+are 20-50 km wide). Daily rain and temperature 1991-2049 are fetched once (about 2,200 weighted
+calls, 30 requests of 2 years, within the call budget; task `update_climate`, at the worker's start
+and daily at 04:25 UTC until complete) and kept as monthly sums (`weather_climate`).
+`GET /weather/climate.json` compares 1991-2020 with 2021-2035 and 2036-2049 per season (winter =
+December to February): change of rain (%), temperature (degC) and days with at least 20 mm, as the
+models' median and range, plus each decade's yearly values. The Rain panel shows it under
+"Climate around 2050 (scenario)". Attribution: CMIP6 (CC BY 4.0), via Open-Meteo.
+
+**Where the rain is shown (2026-12-02).** Only inside the current area of interest: the same area
+as the buildings and the other modules, Robin's AOI for "precipitation" - the official watersheds
+(`einzugsgebiete.gpkg`, the national layer) along the chosen river section, whole, plus 500 m
+along the river. Nothing upstream and nothing outside: an AOI is the area chosen, and upstream
+reaches into France, where no station measures (the teacher's point). Upstream rain matters for
+the river's water, so it belongs to the river model (which keeps the gauge catchments), not to the
+map. (From 2026-11-30 to 2026-12-02 the section and everything upstream, or the whole basin, by
+choice.)
+
+The area is cut once into the 1 km cells and sub-catchments it covers (`weather_areas`,
+`weather_area_parts`: each part with its `share` of the cell or sub-catchment), under a key that
+changes with the area. `GET /weather/rain-area.json` tells the area (label, km², key, the CQL
+filter `area_key = '…'` and the cut layers). The 2D layers become their `_aoi` versions, so the
+colours are drawn in the AOI's own shape; the falling rain gets the cells reaching into the area
+with their share and, for a cell partly inside, its inside part's outline: the drops fall only
+there, as many as the part's share of the cell. A cell's rain is the same all over it (1 km map)
+and the model rain is one value per sub-catchment, so a part keeps its cell's or sub-catchment's
+value. Without an AOI (module missing) the whole basin is shown, and the answer says why.
 
 Being in their own workspace, these layers are not in the twin's automatic catalogue; the map
 panel chooses when to show them. They are meant to replace the station map of
@@ -136,9 +168,13 @@ origin of `RR_stn` is checked against the ASTA stations.
 * `GET /weather/aoi` reads the current reach from the AOI module's tables (read only) and gives
   the sub-catchments it runs through (`local`: rain reaching the river along the reach) and all
   those upstream (`upstream`: all the rain flowing past it), with their rain on request.
+* Since 2026-12-02 the AOI's "precipitation" area is its "watersheds" (the official national
+  sub-catchments along the reach + 500 m along the river), the same as the buildings', and the
+  map shows the rain only there (see "Where the rain is shown"). The gauge sub-catchments below
+  are its "watersheds_gauged" variant, still built for every reach, for the river model.
 * `python -m eddie_weather.export_watersheds <file>` writes the sub-catchments as the AOI's
-  watershed layer (EPSG:2169, its rule). With `AOI_WATERSHEDS_PATH` pointing at it, the AOI's
-  "watersheds" area is real instead of a 5 km band. That setting belongs to the AOI module.
+  "watersheds_gauged" layer (EPSG:2169, its rule; `AOI_WATERSHEDS_GAUGED_PATH`, until 2026-12-02
+  `AOI_WATERSHEDS_PATH`). Without it that variant is a 5 km band. That setting belongs to the AOI module.
   On the twin (28 November 2026): the file is `eddie_weather/aoi_watersheds.gpkg` in this
   folder, already shared with the backend and the worker, and `docker-compose.override.yml`
   sets `AOI_WATERSHEDS_PATH=/venv/lib/python3.11/site-packages/eddie_weather/aoi_watersheds.gpkg`
@@ -146,8 +182,9 @@ origin of `RR_stn` is checked against the ASTA stations.
   degraded). The AOI's envelope grows with it, which is harmless: only the start-up base data
   uses it, and it downloads nothing. Write the file again if the sub-catchments change.
 * `tasks.derive_precipitation` is the AOI's precipitation follower (`eddie_aoi.resolver.FOLLOWERS`):
-  for the current reach, the newest station hour over its watersheds, from the 1 km map's cells
-  inside them (cells, mean, max), with the AOI scope (reach, variant, degraded). It replaces
+  for the current reach, the newest station hour over its area, from the 1 km map's cells
+  reaching into it (cells, mean weighted by each cell's part inside, max), with the AOI scope
+  (reach, variant, degraded). It replaces
   `eddie_precip_interpolation.tasks.derive_precipitation` there; the old module's own layers
   keep running until the team retires them.
 
@@ -160,7 +197,7 @@ A sub-catchment is whole: for a short reach it is larger than the land near the 
 | `stations.py` | ASTA services: requests, clock conversion, parsing, timing measure |
 | `sources.py` | Open-Meteo archive (ERA5, ERA5-Land) and forecast (ICON), call budget, retries |
 | `catchment.py` | Sub-catchments, grid weights, area averages, the fixed 1 km grid, station rain per area and per cell (IDW), levels of detail, volumes |
-| `geoserver.py` | The two map layers in GeoServer: time dimension and colours, from the code |
+| `geoserver.py` | The map layers in GeoServer (and their versions cut to the AOI): time dimension and colours, from the code |
 | `hydro.py` | GR4J, Oudin evaporation, KGE and NSE, DDS calibration |
 | `alzette.py` | The six gauges, their order, the model periods |
 | `camels.py`, `check_camels.py` | Reading CAMELS-LUX; quick model check on CAMELS-LUX alone |
@@ -178,13 +215,15 @@ A sub-catchment is whole: for a short reach it is larger than the land near the 
 * `weather_models`: the tuned GR4J of each gauge, its scores and saved state.
 * `weather_grid_cells`, `weather_grid_values`: the 1 km cells (with a `geometry` column) and the map's hourly rain per cell.
 * `weather_jobs`: the backfill log, so a restart resumes where it stopped; also the days asked for on the map.
-* Views `weather_rain_map` and `weather_rain_areas`: what GeoServer publishes (see "The map of measured rain").
+* `weather_areas`, `weather_area_parts`: the areas of interest the rain is shown for, cut into the cells and sub-catchments they cover (with a `geometry` column), one set per area key.
+* Views `weather_rain_map`, `weather_rain_areas` and their `_aoi` versions: what GeoServer publishes (see "The map of measured rain").
+* `weather_settings`: shared settings (none used since 2026-12-02).
 
 ## Schedule (UTC)
 
 | When | Task | What |
 |---|---|---|
-| every hour at :10 | `update_stations` (live) | latest measured hours, then the measured and the twin's rain |
+| every 15 minutes (:05, :20, :35, :50) | `update_stations` (live) | the newest measured hour, then the measured and the twin's rain; asked four times an hour, as the live service gives only the newest hour and the archive is about a day behind (each value is still one hour of rain) |
 | every hour at :20 | `update_forecast` | ICON from a week ago to a week ahead (provisional) |
 | every hour at :35 | `update_flow` | GR4J of the tuned gauges |
 | every hour at :45 | `backfill` | one more year of reanalysis, then one year of soil moisture for the years fetched before it was added (newest first), while the day's budget allows |
@@ -214,7 +253,8 @@ fetched before it was added costs about 800 calls a year (ERA5-Land only). The s
 | `GET /weather/quality[?start=…&end=…]` | model against measured rain per area: hours, days, totals, bias, hourly and daily correlation, wet/dry agreement (default: last 90 days) |
 | `GET /weather/status` | what is stored, the backfill log, the stations, the model scores |
 | `POST /weather/map/day` with `{"date": "YYYY-MM-DD"}` | draws that Luxembourg day's map of measured rain if missing: `ready`, `cached`, or `no_data` (404) |
-| `GET /weather/rain-area.json` (POST `{"mode": "upstream" \| "basin"}`) | where the rain is shown: the AOI section and upstream (default), or the whole basin; its sub-catchments and the CQL filter |
+| `GET /weather/rain-area.json` | where the rain is shown: the current area of interest (label, km², key, CQL filter, cut layers) |
+| `GET /weather/climate.json` | the climate around 2050: change of rain, temperature and heavy-rain days per season (median and range of 7 models) |
 | `GET /weather/map/cells.json?start=…&end=…` or `?latest=3` | the rain of each 1 km cell per hour (stations' map, or the model rain per sub-catchment for older hours), for the falling rain; `no_data` (404) when neither is stored |
 | `GET /weather/terria/rain/<date>.json` | Terria init file: that day's rain (sub-catchments, and the map when stations measured) |
 | `POST /weather/run/<setup\|backfill\|catch_up\|forecast\|stations\|flow\|calibrate\|publish>` | starts a step now |

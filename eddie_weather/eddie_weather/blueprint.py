@@ -8,7 +8,8 @@ GET  /weather/stations               the measuring stations and their latest val
 GET  /weather/quality                model rain against measured rain, per sub-catchment
 GET  /weather/status                 what is stored, the backfill log, the model scores
 POST /weather/map/day                draw the map of measured rain of a day ({"date": "YYYY-MM-DD"}, Luxembourg day)
-GET  /weather/rain-area.json            where the rain is shown: AOI section and upstream, or the basin (POST {"mode"})
+GET  /weather/rain-area.json         where the rain is shown: the current area of interest (Robin's AOI)
+GET  /weather/climate.json           the climate around 2050: change of rain, temperature, heavy days per season
 GET  /weather/map/cells.json?start=&end=  that map as numbers (1 km cells, wet cells' mm per hour), or ?latest=3
 GET  /weather/terria/rain/<date>.json a Terria init file showing that day's rain (the map and the sub-catchments)
 GET  /weather/wms/<date>/capabilities.xml  GeoServer's capabilities of the weather layers, time narrowed to that day
@@ -301,22 +302,76 @@ def terria_rain(date: str):
     return response
 
 
-def _capabilities(narrow):
-    """GeoServer's capabilities of the weather workspace, rewritten by ``narrow(xml, internal, public)``."""
+# GeoServer's capabilities, kept (2026-12-02): GeoServer works out the time range of every layer
+# for them (seconds over 50 years of hourly rain: 4.3 s measured on the twin with the AOI layers),
+# while every use here replaces those times (the replayed hours) or removes them (latest). Only
+# the list of layers and their settings is used, which changes when the layers are published.
+CAPABILITIES_KEEP_S = 3600.0
+_CAPABILITIES: dict = {}
+
+
+def _geoserver_capabilities(internal: str):
+    """(xml, None) or (None, error response): from memory when fetched within the last hour."""
+    import time  # pylint: disable=import-outside-toplevel
+
     import requests  # pylint: disable=import-outside-toplevel
-    from flask import Response  # pylint: disable=import-outside-toplevel
 
     from eddie_weather import geoserver  # pylint: disable=import-outside-toplevel
 
-    internal = _geoserver_url(internal=True)
+    kept = _CAPABILITIES.get(internal)
+    if kept and time.monotonic() - kept[0] < CAPABILITIES_KEEP_S:
+        return kept[1], None
     try:
         answer = requests.get(f"{internal}/{geoserver.WORKSPACE}/wms", timeout=30,
                               params={"service": "WMS", "version": "1.3.0", "request": "GetCapabilities"})
     except requests.RequestException as error:
-        return jsonify({"status": "error", "message": f"GeoServer not reachable: {error}"}), 502
+        if kept:  # GeoServer down for a moment: the last description still names the right layers
+            return kept[1], None
+        return None, (jsonify({"status": "error", "message": f"GeoServer not reachable: {error}"}), 502)
     if answer.status_code != 200:
-        return jsonify({"status": "error", "message": f"GeoServer answered HTTP {answer.status_code}"}), 502
-    response = Response(narrow(answer.text, internal, _geoserver_url()), mimetype="text/xml")
+        if kept:
+            return kept[1], None
+        return None, (jsonify({"status": "error", "message": f"GeoServer answered HTTP {answer.status_code}"}), 502)
+    # Kept only once every weather layer is in it: a backend started before the worker published
+    # the layers (both restart together) would otherwise hand out a description without them.
+    if all(f"<Name>{layer}</Name>" in answer.text for layer in geoserver.LAYERS):
+        _CAPABILITIES[internal] = (time.monotonic(), answer.text)
+    return answer.text, None
+
+
+def _warm_capabilities() -> None:
+    """Fetch GeoServer's description in the background when it is not kept yet."""
+    import threading  # pylint: disable=import-outside-toplevel
+    import time  # pylint: disable=import-outside-toplevel
+
+    internal = _geoserver_url(internal=True)
+    kept = _CAPABILITIES.get(internal)
+    if (kept and time.monotonic() - kept[0] < CAPABILITIES_KEEP_S - 300) or _WARMING:
+        return
+    _WARMING.append(True)
+
+    def fetch():
+        try:
+            _geoserver_capabilities(internal)
+        except Exception:  # pylint: disable=broad-except  # only a head start: a replay asks again
+            pass
+        finally:
+            _WARMING.clear()
+    threading.Thread(target=fetch, daemon=True).start()
+
+
+_WARMING: list = []
+
+
+def _capabilities(narrow):
+    """GeoServer's capabilities of the weather workspace, rewritten by ``narrow(xml, internal, public)``."""
+    from flask import Response  # pylint: disable=import-outside-toplevel
+
+    internal = _geoserver_url(internal=True)
+    xml, error = _geoserver_capabilities(internal)
+    if error is not None:
+        return error
+    response = Response(narrow(xml, internal, _geoserver_url()), mimetype="text/xml")
     response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -373,48 +428,74 @@ def _reach_label(reach_id: str) -> str:
 
 
 def rain_area(conn=None) -> dict:
-    """Where the twin's rain is shown (2026-11-30): the current AOI section and everything upstream
-    of it (``mode`` "upstream", the default: the rain that can reach the river at the section), or
-    the whole basin ("basin"). Shared by the 2D layers (eddie_water_level's init, a CQL filter on
-    the sub-catchments) and the falling rain (``/weather/map/cells.json``).
+    """Where the twin's rain is shown (2026-12-02): only inside the current area of interest, the
+    same area as the buildings and the other modules - Robin's AOI for the dataset
+    "precipitation": the official watersheds (einzugsgebiete.gpkg) along the section, whole, plus
+    500 m along the river. Nothing upstream and nothing of France: the teacher's point - an AOI is
+    the area chosen, and upstream reaches into France, where no station measures. (Until
+    2026-12-02 the section and everything upstream, or the whole basin, by choice.)
 
-    ``places`` is None for the whole basin. Without an AOI section (module missing, no reach) the
-    whole basin is shown and ``note`` says why. ``key`` changes with the area, for map item ids.
+    Shared by the 2D layers (eddie_water_level's init: ``layers`` swaps a layer for its cut
+    version, filtered by ``cql``) and the falling rain (``/weather/map/cells.json``). The area is
+    cut once into the 1 km cells and sub-catchments it covers (stored under ``key``, which changes
+    with the area, so map items are loaded again). Without an AOI (module missing, no reach) the
+    whole basin is shown and ``note`` says why.
     """
     import hashlib  # pylint: disable=import-outside-toplevel
     import time  # pylint: disable=import-outside-toplevel
 
+    from shapely.geometry import mapping  # pylint: disable=import-outside-toplevel
+
     from eddie_weather import db, pipeline  # pylint: disable=import-outside-toplevel
+
+    basin = {"mode": "basin", "reach_id": None, "label": "whole basin", "key": "basin", "cql": None,
+             "layers": None, "area_km2": None, "cells": None, "variant_key": None, "degraded": False, "note": None}
 
     def answer(connection):
         db.ensure_tables(connection)
-        mode = db.read_setting(connection, pipeline.RAIN_AREA_SETTING, "upstream")
-        mode = mode if mode in pipeline.RAIN_AREA_MODES else "upstream"
-        basin = {"mode": mode, "places": None, "section": None, "reach_id": None, "label": "whole basin",
-                 "key": "basin", "cql": None, "note": None}
-        if mode == "basin":
-            return basin
         try:
             from eddie_weather.tasks import _aoi_area_lonlat  # pylint: disable=import-outside-toplevel
 
             area, scope = _aoi_area_lonlat()  # the CURRENT section: read every time, it may have changed
-            cache_key = (scope.reach_id, getattr(scope, "variant_key", None))
-            cached = _AREA_CACHE.get(cache_key)
-            if cached and time.monotonic() - cached[0] < AREA_CACHE_S:
-                return cached[1]
-            section, places = pipeline.section_and_upstream(connection, area)
-        except Exception as error:  # pylint: disable=broad-except  # no AOI: the whole basin, said so
-            return dict(basin, note=f"No AOI section available ({error}): the whole basin is shown.")
-        if not places:
-            return dict(basin, note="The AOI section lies outside the Alzette sub-catchments: the whole basin is shown.")
-        label = f"{_reach_label(scope.reach_id)} and upstream"
-        result = {"mode": mode, "places": places, "section": section, "reach_id": scope.reach_id, "label": label,
-                  "key": "up-" + hashlib.md5(",".join(places).encode()).hexdigest()[:8],
-                  "cql": "place_id IN (" + ",".join(f"'{p}'" for p in places) + ")",
-                  "area_km2": round(sum(r["area_km2"] for r in db.read_places(connection, "sub_catchment")
-                                        if r["place_id"] in places), 1),
-                  "degraded": bool(getattr(scope, "degraded", False)), "note": None}
+        except ImportError as error:  # no AOI module: the whole basin, said so
+            return dict(basin, note=f"No area of interest available ({error}): the whole basin is shown.")
+        except Exception as error:  # pylint: disable=broad-except
+            # A new section still being built (its tables busy): the area shown until now, said
+            # so, rather than making the map wait; the next request (15 s) tries again.
+            if _LAST_AREA:
+                return dict(_LAST_AREA[0], note="The new area of interest is still being prepared: "
+                                                "the previous one is shown for now.")
+            return dict(basin, note=f"No area of interest available yet ({str(error)[:200]}): the whole basin is shown.")
+        variant = getattr(scope, "variant_key", None)
+        cache_key = (scope.reach_id, variant)
+        cached = _AREA_CACHE.get(cache_key)
+        if cached and time.monotonic() - cached[0] < AREA_CACHE_S:
+            return cached[1]
+        key = "aoi-" + hashlib.md5(f"{AREA_VERSION}|{area.wkb_hex}".encode()).hexdigest()[:10]
+        if not db.has_area(connection, key):
+            cut = pipeline.area_parts(connection, area)
+            if not cut["cells"]:
+                return dict(basin, note="The area of interest lies outside the Alzette basin's cells: "
+                                        "the whole basin is shown.")
+            db.write_area(connection, {"area_key": key, "reach_id": scope.reach_id, "variant_key": variant,
+                                       "area_km2": round(cut["area_km2"], 3), "geojson": mapping(cut["area"])},
+                          cut["parts"])
+        cells = db.read_area_parts(connection, key, "cell")
+        import sqlalchemy as sa  # pylint: disable=import-outside-toplevel
+
+        km2 = float(connection.execute(sa.select(db.areas_table.c.area_km2)
+                                       .where(db.areas_table.c.area_key == key)).scalar() or 0.0)
+        degraded = bool(getattr(scope, "degraded", False))
+        result = {"mode": "aoi", "reach_id": scope.reach_id, "label": _reach_label(scope.reach_id), "key": key,
+                  "cql": f"area_key = '{key}'",
+                  "layers": {db.RAIN_MAP_VIEW: db.RAIN_MAP_AOI_VIEW, db.RAIN_AREAS_VIEW: db.RAIN_AREAS_AOI_VIEW},
+                  "area_km2": round(km2, 1), "cells": int(len(cells)), "variant_key": variant,
+                  "degraded": degraded,
+                  "note": (f"The AOI module has no watersheds for this section ({getattr(scope, 'degraded_reason', '')}): "
+                           "its stand-in area is shown.") if degraded else None}
         _AREA_CACHE[cache_key] = (time.monotonic(), result)
+        _PARTS_CACHE[key] = cells
+        _LAST_AREA[:] = [result]
         return result
 
     if conn is not None:
@@ -425,21 +506,30 @@ def rain_area(conn=None) -> dict:
     return result
 
 
-@blueprint.route("/weather/rain-area.json", methods=["GET", "POST"])
-def rain_area_route():
-    """GET: where the rain is shown (see :func:`rain_area`). POST {"mode": "upstream" | "basin"}:
-    choose it, for every viewer of the twin."""
-    from eddie_weather import db, pipeline  # pylint: disable=import-outside-toplevel
+AREA_VERSION = 1  # raise when area_parts changes: the stored cut areas are made again
+_PARTS_CACHE: dict = {}
+_LAST_AREA: list = []  # the last area shown, for a moment when the new one cannot be read
 
-    if request.method == "POST":
-        mode = (request.get_json(silent=True) or {}).get("mode")
-        if mode not in pipeline.RAIN_AREA_MODES:
-            return _error(f"mode must be one of {', '.join(pipeline.RAIN_AREA_MODES)}")
-        with _transaction(_engine()) as conn:
-            db.ensure_tables(conn)
-            db.write_setting(conn, pipeline.RAIN_AREA_SETTING, mode)
-            conn.commit()
-        _AREA_CACHE.clear()
+
+def _area_cells(conn, area: dict):
+    """The cells' parts of the area shown (None: the whole basin)."""
+    from eddie_weather import db  # pylint: disable=import-outside-toplevel
+
+    if area.get("mode") != "aoi":
+        return None
+    cells = _PARTS_CACHE.get(area["key"])
+    if cells is None:
+        cells = _PARTS_CACHE[area["key"]] = db.read_area_parts(conn, area["key"], "cell")
+    return cells
+
+
+@blueprint.route("/weather/rain-area.json", methods=["GET"])
+def rain_area_route():
+    """Where the rain is shown: the current area of interest (see :func:`rain_area`).
+
+    The map asks it as soon as it opens (and every 15 s): GeoServer's description is fetched
+    then, beside it, so the first replay does not wait for it (2026-12-02)."""
+    _warm_capabilities()
     response = jsonify(rain_area())
     response.headers["Cache-Control"] = "no-store"
     return response
@@ -449,8 +539,9 @@ def rain_area_route():
 def map_cells():
     """The rain of each 1 km cell per hour as numbers, for the falling rain:
     ``?start=&end=`` (UTC, at most 72 h; drawn if missing) or ``?latest=3`` (the newest hours).
-    Only the cells of the area the rain is shown for (:func:`rain_area`); ``area=<key>`` in the
-    query only keeps the browser from mixing up the answers of two areas."""
+    Only the cells reaching into the area the rain is shown for (:func:`rain_area`), with their
+    share inside it; ``area=<key>`` in the query only keeps the browser from mixing up the answers
+    of two areas."""
     from eddie_weather import db, pipeline  # pylint: disable=import-outside-toplevel
 
     try:
@@ -465,11 +556,12 @@ def map_cells():
         with _transaction(_engine()) as conn:
             db.ensure_tables(conn)
             area = rain_area(conn)
-            report = pipeline.rain_cells(conn, pipeline.load_places(conn), start, end, latest, area=area["places"])
+            report = pipeline.rain_cells(conn, pipeline.load_places(conn), start, end, latest,
+                                         area=_area_cells(conn, area))
             conn.commit()
     except ValueError as error:
         return _error(str(error))
-    report["area"] = {k: area[k] for k in ("mode", "label", "key", "places", "note")}
+    report["area"] = {k: area[k] for k in ("mode", "label", "key", "area_km2", "note")}
     response = jsonify(report)
     response.headers["Cache-Control"] = "public, max-age=120"
     return response, (NOT_FOUND if report["status"] == "no_data" else 200)
@@ -495,8 +587,12 @@ def prepare_rain_period(days) -> dict:
     counts the hours that have the twin's rain per sub-catchment (``rain_best``: measured, ERA5 or
     forecast), the only rain of the days older than the stations' 366 days. Answer:
     ``station_days`` (the days with the 1 km map), ``model_days`` (the days without it that have
-    rain per sub-catchment), ``hours`` (all hours of the period).
+    rain per sub-catchment), ``hours`` (all hours of the period), ``forecast_days`` (the model
+    days that are still to come: forecast, 2026-12-03) and ``forecast_until`` (the end of the
+    stored forecast, UTC ISO, or None).
     """
+    import sqlalchemy as sa  # pylint: disable=import-outside-toplevel
+
     from eddie_weather import db, pipeline  # pylint: disable=import-outside-toplevel
 
     days = list(days)
@@ -517,9 +613,32 @@ def prepare_rain_period(days) -> dict:
                 station_days.append(day)
             elif day in best_days:
                 model_days.append(day)
+        until = conn.execute(sa.select(sa.func.max(db.values_table.c.time_utc)).where(
+            db.values_table.c.variable == "rain_best", db.values_table.c.level == "hour")).scalar()
         conn.commit()
+    today = pd.Timestamp.now(tz="UTC").date().isoformat()
+    until = pd.Timestamp(until) if until is not None else None
+    if until is not None:
+        until = (until.tz_localize("UTC") if until.tzinfo is None else until.tz_convert("UTC")) + pd.Timedelta(hours=1)
     return {"station_days": station_days, "model_days": model_days, "hours": int((end - start) / pd.Timedelta(hours=1)),
-            "start": start.isoformat(), "end": end.isoformat()}
+            "start": start.isoformat(), "end": end.isoformat(),
+            "forecast_days": [day for day in model_days if day > today],
+            "forecast_until": until.isoformat() if until is not None else None}
+
+
+@blueprint.route("/weather/climate.json", methods=["GET"])
+def climate_route():
+    """The climate around 2050 (2026-12-03): per season, the change of rain (%), temperature
+    (degC) and heavy-rain days from 1991-2020 to 2021-2035 and 2036-2049, as the median of the
+    climate models and their range; see eddie_weather.climate. Averages, not any day's weather."""
+    from eddie_weather import climate, db  # pylint: disable=import-outside-toplevel
+
+    with _engine().begin() as conn:
+        db.ensure_tables(conn)
+        answer = climate.report(conn)
+    response = jsonify(answer)
+    response.headers["Cache-Control"] = "max-age=600"
+    return response
 
 
 @blueprint.route("/weather/status", methods=["GET"])
@@ -557,6 +676,7 @@ def run(step: str):
         "flow": tasks.update_flow.delay,
         "rebuild_best": tasks.rebuild_best.delay,
         "publish": tasks.publish_layers.delay,
+        "climate": tasks.update_climate.delay,
         "stations": lambda: tasks.update_stations.delay(payload.get("mode", "auto")),
         "calibrate": lambda: tasks.calibrate.delay(int(payload["gauge_id"]), payload["flow_csv"],
                                                    int(payload.get("iterations", 1500))),

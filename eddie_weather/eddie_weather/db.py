@@ -1,4 +1,4 @@
-"""Storage of the weather module: six tables in the twin's PostGIS database.
+"""Storage of the weather module: the tables in the twin's PostGIS database.
 
 * ``weather_places``: the areas (sub-catchments and gauge catchments) with their outline.
 * ``weather_values``: every value in one shape: place, variable, level, time (UTC, start of
@@ -10,9 +10,11 @@
 * ``weather_grid_cells`` and ``weather_grid_values``: the map of measured rain, on the fixed
   1 km grid the areas' rain is computed on (recent days, and the days asked for).
 
-On PostGIS, two views are published by GeoServer as time layers (workspace ``weather``):
-``weather_rain_map`` (the grid cells' rain per hour) and ``weather_rain_areas`` (the
-sub-catchments' rain of the twin per hour, with its quality).
+On PostGIS, four views are published by GeoServer as time layers (workspace ``weather``):
+``weather_rain_map`` (the grid cells' rain per hour), ``weather_rain_areas`` (the
+sub-catchments' rain of the twin per hour, with its quality), and the same two cut to an area,
+``weather_rain_map_aoi`` and ``weather_rain_areas_aoi`` (``weather_areas`` and
+``weather_area_parts``: the AOI areas the rain is shown for, since 2026-12-02).
 
 Every value carries its quality, ranked: ``measured`` (stations) > ``final`` (reanalysis) >
 ``provisional`` (forecast, recent days, or a period not complete yet). A value is replaced
@@ -47,6 +49,14 @@ GRID_CELLS = "weather_grid_cells"
 GRID_VALUES = "weather_grid_values"
 RAIN_MAP_VIEW = "weather_rain_map"
 RAIN_AREAS_VIEW = "weather_rain_areas"
+# 2026-12-02 (Lagloire): the rain shown only inside the current AOI (Robin's official watersheds
+# along the section + 500 m along the river). An area's parts are stored once per area key: the
+# 1 km cells and the sub-catchments cut to it. The two views below join them to the rain, so the
+# map draws the rain in the AOI's own shape (CQL filter ``area_key``).
+AREAS = "weather_areas"
+AREA_PARTS = "weather_area_parts"
+RAIN_MAP_AOI_VIEW = "weather_rain_map_aoi"
+RAIN_AREAS_AOI_VIEW = "weather_rain_areas_aoi"
 
 metadata = sa.MetaData()
 
@@ -138,8 +148,43 @@ jobs_table = sa.Table(
 )
 
 
-# Choices made on the map that every viewer shares (2026-11-30): "rain_area" = "upstream"
-# (the current AOI section and everything upstream of it, the default) or "basin".
+areas_table = sa.Table(
+    AREAS, metadata,
+    sa.Column("area_key", sa.Text, primary_key=True),
+    sa.Column("reach_id", sa.Text),
+    sa.Column("variant_key", sa.Text),
+    sa.Column("area_km2", sa.Float, nullable=False),
+    sa.Column("geojson", sa.Text, nullable=False),  # the whole area, lon/lat
+    sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
+)
+
+area_parts_table = sa.Table(
+    AREA_PARTS, metadata,
+    sa.Column("area_key", sa.Text, primary_key=True),
+    sa.Column("kind", sa.Text, primary_key=True),  # cell | place
+    sa.Column("part_id", sa.Text, primary_key=True),  # cell_id or place_id
+    sa.Column("place_id", sa.Text, nullable=False),  # the sub-catchment (a cell's own)
+    sa.Column("share", sa.Float, nullable=False),  # part of the cell / sub-catchment inside the area
+    sa.Column("area_km2", sa.Float, nullable=False),
+    sa.Column("geojson", sa.Text, nullable=False),  # the part inside the area, lon/lat
+)
+
+# Climate around 2050 (2026-12-03, eddie_weather.climate): monthly sums of each climate model at
+# the basin's centre, 1991-2049.
+CLIMATE = "weather_climate"
+climate_table = sa.Table(
+    CLIMATE, metadata,
+    sa.Column("model", sa.Text, primary_key=True),
+    sa.Column("year", sa.Integer, primary_key=True),
+    sa.Column("month", sa.Integer, primary_key=True),
+    sa.Column("rain_mm", sa.Float),
+    sa.Column("temp_c", sa.Float),
+    sa.Column("heavy_days", sa.Integer),
+    sa.Column("days", sa.Integer, nullable=False),
+    sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
+)
+
+# Shared settings (2026-11-30, kept for later use; the "rain_area" choice is gone since 2026-12-02).
 SETTINGS = "weather_settings"
 settings_table = sa.Table(
     SETTINGS, metadata,
@@ -197,12 +242,16 @@ def ensure_tables(conn: Connection) -> None:
             {"t": GRID_CELLS}).first()
         if not has_cell_geometry:
             conn.execute(sa.text(f"ALTER TABLE {GRID_CELLS} ADD COLUMN IF NOT EXISTS geometry geometry(Polygon, 4326)"))
+        has_part_geometry = conn.execute(sa.text(
+            "SELECT 1 FROM information_schema.columns WHERE table_name = :t AND column_name = 'geometry'"),
+            {"t": AREA_PARTS}).first()
+        if not has_part_geometry:
+            conn.execute(sa.text(f"ALTER TABLE {AREA_PARTS} ADD COLUMN IF NOT EXISTS geometry geometry(MultiPolygon, 4326)"))
         views = {r[0] for r in conn.execute(sa.text(
-            "SELECT viewname FROM pg_views WHERE viewname IN (:a, :b)"), {"a": RAIN_MAP_VIEW, "b": RAIN_AREAS_VIEW})}
-        if RAIN_MAP_VIEW not in views:
-            conn.execute(sa.text(VIEW_SQL[RAIN_MAP_VIEW]))
-        if RAIN_AREAS_VIEW not in views:
-            conn.execute(sa.text(VIEW_SQL[RAIN_AREAS_VIEW]))
+            "SELECT viewname FROM pg_views WHERE viewname = ANY(:names)"), {"names": list(VIEW_SQL)})}
+        for name, sql in VIEW_SQL.items():
+            if name not in views:
+                conn.execute(sa.text(sql))
     _READY.add(conn.engine)
 
 
@@ -217,6 +266,17 @@ VIEW_SQL = {
         SELECT p.place_id, p.name, v.time_utc, v.value AS rain_mm, v.quality, v.source, p.geometry
         FROM {VALUES} v JOIN {PLACES} p ON p.place_id = v.place_id
         WHERE v.variable = 'rain_best' AND v.level = 'hour' AND p.kind = 'sub_catchment'""",
+    # The same, cut to an area (filter on area_key): the cells' and sub-catchments' parts inside it.
+    RAIN_MAP_AOI_VIEW: f"""
+        CREATE OR REPLACE VIEW {RAIN_MAP_AOI_VIEW} AS
+        SELECT a.area_key, v.cell_id, v.time_utc, v.rain_mm, v.stations_used, a.place_id, a.share, a.geometry
+        FROM {GRID_VALUES} v JOIN {AREA_PARTS} a ON a.kind = 'cell' AND a.part_id = v.cell_id""",
+    RAIN_AREAS_AOI_VIEW: f"""
+        CREATE OR REPLACE VIEW {RAIN_AREAS_AOI_VIEW} AS
+        SELECT a.area_key, a.place_id, p.name, v.time_utc, v.value AS rain_mm, v.quality, v.source, a.geometry
+        FROM {VALUES} v JOIN {AREA_PARTS} a ON a.kind = 'place' AND a.part_id = v.place_id
+        JOIN {PLACES} p ON p.place_id = a.place_id
+        WHERE v.variable = 'rain_best' AND v.level = 'hour'""",
 }
 
 
@@ -547,6 +607,68 @@ def delete_grid_hours(conn: Connection, before, keep: Sequence[Tuple[object, obj
     for start, end in keep:
         condition = condition & ~((t.c.time_utc >= _utc(start)) & (t.c.time_utc < _utc(end)))
     return conn.execute(t.delete().where(condition)).rowcount or 0
+
+
+# --- the areas the rain is shown for ---------------------------------------------------------
+
+def has_area(conn: Connection, key: str) -> bool:
+    return conn.execute(sa.select(areas_table.c.area_key).where(areas_table.c.area_key == key)).first() is not None
+
+
+def write_area(conn: Connection, area: dict, parts: Sequence[dict]) -> int:
+    """Store an area (area_key, reach_id, variant_key, area_km2, geojson dict) and its parts
+    (kind, part_id, place_id, share, area_km2, geojson dict). The key names the content, so a copy
+    already there (another request stored it meanwhile) is kept as it is: no error, no duplicate."""
+    key = area["area_key"]
+    records = [dict(p, area_key=key, geojson=json.dumps(p["geojson"])) for p in parts]
+    if records:
+        conn.execute(_insert(conn)(area_parts_table).on_conflict_do_nothing(), records)
+    conn.execute(_insert(conn)(areas_table).values(**dict(area, geojson=json.dumps(area["geojson"]), updated_at=_now()))
+                 .on_conflict_do_nothing())
+    if conn.engine.dialect.name == "postgresql":
+        conn.execute(sa.text(
+            f"UPDATE {AREA_PARTS} SET geometry = ST_Multi(ST_CollectionExtract("
+            f"ST_SetSRID(ST_GeomFromGeoJSON(geojson), 4326), 3)) WHERE area_key = :k AND geometry IS NULL"), {"k": key})
+    return len(records)
+
+
+def read_area_parts(conn: Connection, key: str, kind: str = "cell") -> pd.DataFrame:
+    """The parts of an area: part_id, place_id, share, area_km2, geojson (dict)."""
+    t = area_parts_table
+    query = sa.select(t.c.part_id, t.c.place_id, t.c.share, t.c.area_km2, t.c.geojson) \
+        .where(t.c.area_key == key, t.c.kind == kind).order_by(t.c.part_id)
+    frame = pd.DataFrame(conn.execute(query).mappings().all(),
+                         columns=["part_id", "place_id", "share", "area_km2", "geojson"])
+    if not frame.empty:
+        frame["geojson"] = frame["geojson"].map(json.loads)
+    return frame
+
+
+# --- climate around 2050 -------------------------------------------------------------------
+
+def write_climate(conn: Connection, months: pd.DataFrame) -> int:
+    """Upsert monthly climate rows (model, year, month, rain_mm, temp_c, heavy_days, days)."""
+    if months.empty:
+        return 0
+    now = _now()
+    records = [{"model": str(r.model), "year": int(r.year), "month": int(r.month),
+                "rain_mm": None if pd.isna(r.rain_mm) else float(r.rain_mm),
+                "temp_c": None if pd.isna(r.temp_c) else float(r.temp_c),
+                "heavy_days": int(r.heavy_days), "days": int(r.days), "updated_at": now}
+               for r in months.itertuples(index=False)]
+    stmt = _insert(conn)(climate_table)
+    stmt = stmt.on_conflict_do_update(
+        index_elements=["model", "year", "month"],
+        set_={c: stmt.excluded[c] for c in ("rain_mm", "temp_c", "heavy_days", "days", "updated_at")})
+    conn.execute(stmt, records)
+    return len(records)
+
+
+def read_climate(conn: Connection) -> pd.DataFrame:
+    t = climate_table
+    rows = conn.execute(sa.select(t.c.model, t.c.year, t.c.month, t.c.rain_mm, t.c.temp_c, t.c.heavy_days, t.c.days)
+                        .order_by(t.c.model, t.c.year, t.c.month)).mappings().all()
+    return pd.DataFrame(rows, columns=["model", "year", "month", "rain_mm", "temp_c", "heavy_days", "days"])
 
 
 # --- jobs ---------------------------------------------------------------------------------
