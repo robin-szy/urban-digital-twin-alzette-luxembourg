@@ -14,9 +14,19 @@ centimetres over the DEM. Gaps are filled with the lowest height, as scripts/pre
 Memory (2026-12-03): nothing is held as a whole raster. The DEM is copied to <output_dir> as one
 sequential stream (it may sit on a slow Windows bind mount), reprojected by GDAL in its own chunks
 straight into a temporary tiled file (the same call as before, so the same heights), then the lowest
-height is found, N added and the gaps filled band by band. Memory stays at a few
-hundred MB whatever the size of the DEM; progress is printed at least every PROGRESS_EVERY_S, and
-the run stops with a clear message after TIMEOUT_MIN (environment TERRAIN_INPUT_TIMEOUT_MIN).
+height is found, N added and the gaps filled band by band. Memory stays at a few GB whatever the
+size of the DEM (GDAL_CACHE_MB + WARP_MEMORY_MB + two bands); progress is printed at least every
+PROGRESS_EVERY_S, and the run stops with a clear message after TIMEOUT_MIN (environment
+TERRAIN_INPUT_TIMEOUT_MIN; build_lidar_terrain.sh passes its own step limit).
+
+Speed (2026-12-04): the national LiDAR DEM is 20 billion pixels in EPSG:4326. The warp runs on all
+CPUs (THREADS, environment TERRAIN_THREADS) with chunks aligned on the output's compressed 512 px
+blocks (OPTIMIZE_SIZE: GDAL < 3.8 otherwise writes blocks partially, compresses them, reads them
+back and appends them again); full-width band reads and writes are decompressed and compressed on
+all CPUs (GDAL_NUM_THREADS, NUM_THREADS); N is interpolated band by band as a separable bilinear
+interpolation (the same values as the earlier per-row RegularGridInterpolator, at a fraction of the
+cost); and the tiler input gets internal overviews, which ctb-tile reads for the lower zoom levels
+instead of the whole full-resolution raster for every level.
 
 Writes to <output_dir>:
     dem_4326_ellipsoid.tif   the tiler input
@@ -41,7 +51,6 @@ from rasterio.crs import CRS
 from rasterio.transform import from_origin
 from rasterio.warp import Resampling, calculate_default_transform, reproject
 from rasterio.windows import Window
-from scipy.interpolate import RegularGridInterpolator
 
 GEOID_MODEL = "EGM2008 (EPSG:3855, PROJ grid us_nga_egm08_25)"
 # Spacing of the points where N is computed, in pixels of the reprojected DEM.
@@ -49,15 +58,26 @@ GEOID_STEP_PX = 50
 # Spacing of the geoid grid written for the backend, in metres.
 GEOID_GRID_M = 50.0
 
-# Rows of the reprojected DEM handled at a time (a multiple of the 512 px output tiles) and GDAL's
-# block cache (MB): with GDAL's own chunked warp, a few hundred MB whatever the size of the DEM.
+# Rows of the reprojected DEM handled at a time (a multiple of the 512 px output tiles), GDAL's block
+# cache and warp buffer (MB), and the threads of the warp and of the (de)compression.
 BAND_ROWS = 512
-GDAL_CACHE_MB = 128
+GDAL_CACHE_MB = int(os.environ.get("TERRAIN_GDAL_CACHE_MB", "1024"))
+WARP_MEMORY_MB = int(os.environ.get("TERRAIN_WARP_MB", "1024"))
+THREADS = max(1, int(os.environ.get("TERRAIN_THREADS", "0")) or os.cpu_count() or 1)
 PROGRESS_EVERY_S = 30
-TIMEOUT_MIN = float(os.environ.get("TERRAIN_INPUT_TIMEOUT_MIN", "180"))
+TIMEOUT_MIN = float(os.environ.get("TERRAIN_INPUT_TIMEOUT_MIN", "1440"))
 COPY_CHUNK = 16 * 1024 * 1024
-TILED = {"driver": "GTiff", "dtype": "float32", "count": 1, "compress": "deflate", "tiled": True,
-         "blockxsize": 512, "blockysize": 512, "BIGTIFF": "IF_SAFER"}
+# ZLEVEL 1: deflate as before (ctb-tile's GDAL 2.4 reads it), several times faster to write than the
+# default level 6 for a slightly larger file.
+TILED = {"driver": "GTiff", "dtype": "float32", "count": 1, "compress": "deflate", "zlevel": 1, "tiled": True,
+         "blockxsize": 512, "blockysize": 512, "BIGTIFF": "IF_SAFER", "num_threads": THREADS}
+# Overviews of the tiler input down to about this size (px).
+OVERVIEW_MIN_PX = 256
+
+
+def gdal_env() -> rasterio.Env:
+    """GDAL settings of every step: the block cache, and multithreaded decompression of large reads."""
+    return rasterio.Env(GDAL_CACHEMAX=GDAL_CACHE_MB, GDAL_NUM_THREADS=THREADS, COMPRESS_OVERVIEW="DEFLATE")
 
 _progress = {"phase": "starting", "done": "", "started": time.monotonic()}
 
@@ -113,6 +133,46 @@ def bands(height: int):
         yield Window(0, row, None, min(BAND_ROWS, height - row))
 
 
+def bracket(knots: np.ndarray, positions: np.ndarray):
+    """For each position, the index of the knot at or before it and its weight towards the next knot."""
+    index = np.clip(np.searchsorted(knots, positions, side="right") - 1, 0, len(knots) - 2)
+    weight = (positions - knots[index]) / (knots[index + 1] - knots[index])
+    return index, weight
+
+
+class GeoidBands:
+    """
+    Bilinear interpolation of the coarse grid of N (on rows x cols pixel indices) to every pixel, band by
+    band: first along the columns for the few coarse rows a band needs, then along the rows. The same
+    values as RegularGridInterpolator((rows, cols), coarse) at every pixel, without evaluating it point by
+    point for 20 billion pixels.
+    """
+
+    def __init__(self, rows: np.ndarray, cols: np.ndarray, coarse: np.ndarray, width: int) -> None:
+        self.rows, self.coarse = rows, coarse
+        self.col_index, col_weight = bracket(cols, np.arange(width, dtype="float64"))
+        self.col_weight = col_weight.astype("float32")
+
+    def band(self, row_off: int, height: int) -> np.ndarray:
+        """N (float32) of the full-width band of `height` rows starting at `row_off`."""
+        row_index, row_weight = bracket(self.rows, np.arange(row_off, row_off + height, dtype="float64"))
+        first, last = int(row_index.min()), int(row_index.max()) + 1
+        needed = self.coarse[first:last + 1].astype("float32")
+        along = needed[:, self.col_index] * (1 - self.col_weight) + needed[:, self.col_index + 1] * self.col_weight
+        local = row_index - first
+        weight = row_weight.astype("float32")[:, None]
+        return along[local] * (1 - weight) + along[local + 1] * weight
+
+
+def overview_factors(width: int, height: int) -> list:
+    """Overview factors 2, 4, 8, ... until the smaller side is about OVERVIEW_MIN_PX."""
+    factors, factor = [], 2
+    while min(width, height) / factor >= OVERVIEW_MIN_PX:
+        factors.append(factor)
+        factor *= 2
+    return factors
+
+
 def main(dem_path: str, output_dir: str) -> None:
     dem_path, out = pathlib.Path(dem_path), pathlib.Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -122,25 +182,27 @@ def main(dem_path: str, output_dir: str) -> None:
     local_dem = out / "dem_input.tif"
     copy_with_progress(dem_path, local_dem)
 
-    with rasterio.Env(GDAL_CACHEMAX=GDAL_CACHE_MB), rasterio.open(local_dem) as src:
+    with gdal_env(), rasterio.open(local_dem) as src:
         # The same grid as before (rasterio.warp.reproject onto calculate_default_transform).
         transform, width, height = calculate_default_transform(src.crs, dst_crs, src.width, src.height, *src.bounds)
         src_crs, src_bounds = src.crs, src.bounds
-        print(f"==> Reprojecting {src.width} x {src.height} px to {width} x {height} px in EPSG:4326", flush=True)
+        print(f"==> Reprojecting {src.width} x {src.height} px to {width} x {height} px in EPSG:4326 "
+              f"({THREADS} threads, {WARP_MEMORY_MB} MB warp memory, {GDAL_CACHE_MB} MB GDAL cache)", flush=True)
 
         # Pass 1: reproject into a tiled temporary file. The same call as before, with a file instead of
-        # an array as the destination: GDAL warps it in the same chunks (its default warp memory), so
-        # the heights are identical, and writes them as it goes.
+        # an array as the destination, so the same heights (bilinear, per pixel); GDAL warps it in chunks
+        # of whole output blocks (OPTIMIZE_SIZE) on all CPUs and writes them as it goes.
         reprojected = out / "dem_4326.tmp.tif"
         _report("reprojecting", "GDAL warp running")
         with rasterio.open(reprojected, "w+", height=height, width=width, crs=dst_crs, transform=transform,
                            nodata=np.nan, **TILED) as tmp:
             reproject(rasterio.band(src, 1), rasterio.band(tmp, 1), src_nodata=np.nan, dst_transform=transform,
-                      dst_crs=dst_crs, dst_nodata=np.nan, resampling=Resampling.bilinear)
+                      dst_crs=dst_crs, dst_nodata=np.nan, resampling=Resampling.bilinear,
+                      num_threads=THREADS, warp_mem_limit=WARP_MEMORY_MB, OPTIMIZE_SIZE="TRUE")
     local_dem.unlink()
     # The lowest height (the gap fill), read back band by band.
     lowest = np.inf
-    with rasterio.Env(GDAL_CACHEMAX=GDAL_CACHE_MB), rasterio.open(reprojected) as tmp:
+    with gdal_env(), rasterio.open(reprojected) as tmp:
         for window in bands(height):
             heights = tmp.read(1, window=Window(0, window.row_off, width, window.height))
             if np.isfinite(heights).any():
@@ -156,21 +218,18 @@ def main(dem_path: str, output_dir: str) -> None:
     lat = transform.f + (rows + 0.5) * transform.e
     lon_grid, lat_grid = np.meshgrid(lon, lat)
     coarse = undulation(lon_grid.ravel(), lat_grid.ravel()).reshape(lat_grid.shape)
-    interpolate = RegularGridInterpolator((rows, cols), coarse)
-    all_cols = np.arange(width)
+    geoid_bands = GeoidBands(rows, cols, coarse, width)
 
     # Pass 2: add N, fill the gaps with the lowest height, write the tiler input.
     stats = {"n_min": np.inf, "n_max": -np.inf, "n_sum": 0.0, "h_min": np.inf, "h_max": -np.inf, "gaps": 0}
-    with rasterio.Env(GDAL_CACHEMAX=GDAL_CACHE_MB), rasterio.open(reprojected) as tmp, \
-            rasterio.open(out / "dem_4326_ellipsoid.tif", "w", height=height, width=width, crs=dst_crs,
+    tiler_input = out / "dem_4326_ellipsoid.tif"
+    with gdal_env(), rasterio.open(reprojected) as tmp, \
+            rasterio.open(tiler_input, "w", height=height, width=width, crs=dst_crs,
                           transform=transform, **TILED) as dst:
         for window in bands(height):
             window = Window(0, window.row_off, width, window.height)
             heights = tmp.read(1, window=window)
-            band_rows = np.arange(window.row_off, window.row_off + window.height)
-            geoid = np.empty(heights.shape, dtype="float32")
-            for index, row in enumerate(band_rows):
-                geoid[index] = interpolate(np.column_stack([np.full(width, row), all_cols]))
+            geoid = geoid_bands.band(window.row_off, window.height)
             gaps = np.isnan(heights)
             heights[gaps] = lowest
             heights += geoid
@@ -181,6 +240,13 @@ def main(dem_path: str, output_dir: str) -> None:
                          gaps=stats["gaps"] + int(gaps.sum()))
             _report("adding the EGM2008 geoid", f"{(window.row_off + window.height) / height:.0%}")
     reprojected.unlink()
+
+    # Overviews for ctb-tile, which reads the one matching each zoom level: without them every level
+    # down to 0 is computed from the whole full-resolution raster.
+    factors = overview_factors(width, height)
+    _report("building the overviews for the tiler", f"factors {factors[0]} to {factors[-1]} (GDAL running)")
+    with gdal_env(), rasterio.open(tiler_input, "r+") as dst:
+        dst.build_overviews(factors, Resampling.average)
 
     # N over the DEM in its own CRS, for the backend (a coarse grid: small).
     left, bottom, right, top = src_bounds
