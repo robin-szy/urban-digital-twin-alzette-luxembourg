@@ -1619,7 +1619,20 @@
   // Replay a day or a period with its river: the gauge readings the collector did not record are
   // loaded from heichwaasser.lu first (POST /water-level/load-period, about a minute), then the
   // replay starts; without any reading the replay shows the rain only.
+  // A day as YYYY-MM-DD in Luxembourg time, ``offset`` days from today (2026-12-03, Lagloire).
+  function localDay(offset) {
+    var d = new Date(Date.now() + (offset || 0) * 86400000);
+    function two(n) { return (n < 10 ? "0" : "") + n; }
+    return d.getFullYear() + "-" + two(d.getMonth() + 1) + "-" + two(d.getDate());
+  }
+
   function replayWithRiver(selected) {
+    // 2026-12-03 (Lagloire): days still to come have no river readings to load: the forecast
+    // rain is shown straight away.
+    if (String(selected).split("_")[0] > localDay(0)) {
+      ui.replayInfo.textContent = "Loading the forecast of " + replayLabel(selected) + "…";
+      return replayDay(selected);
+    }
     ui.replayInfo.textContent = "Checking the river readings of " + replayLabel(selected) + "…";
     return fetch(BACKEND_URL + "/water-level/day/" + selected + ".json")
       .then(function (response) { return response.json(); })
@@ -1734,6 +1747,11 @@
             }
             // 2026-11-30 (Lagloire): without gauge readings the replay shows the rain only.
             var message = "Replaying " + replayLabel(selected) + ": rain only, no river readings for these days.";
+            if (String(selected).split("_").pop() > localDay(0)) {
+              // 2026-12-03: the days to come are the forecast (about 7 days ahead).
+              message = "Forecast " + replayLabel(selected) + ": rain forecast (DWD ICON), not measured; " +
+                "no river forecast.";
+            }
             ui.replayInfo.textContent = message;
             return { ok: true, message: message };
           });
@@ -3792,6 +3810,16 @@
       replayPeriod(periodFirst.value, periodLast.value);
     }));
     replay.appendChild(periodButtonRow);
+    // 2026-12-03 (Lagloire): the rain forecast, today and the 6 days after (DWD ICON via
+    // Open-Meteo, stored by eddie_weather). Any day up to 7 days ahead can also be chosen above.
+    var forecastRow = element("div", "wl-row");
+    forecastRow.appendChild(button("Forecast: next 7 days", function () {
+      periodFirst.value = localDay(0);
+      periodLast.value = localDay(6);
+      replayPeriod(localDay(0), localDay(6));
+    }));
+    replay.appendChild(forecastRow);
+    day.max = periodFirst.max = periodLast.max = localDay(7);
     ui.replayInfo = element("div", "wl-note");
     ui.replayInfo.id = "water-level-control-replay";
     replay.appendChild(ui.replayInfo);

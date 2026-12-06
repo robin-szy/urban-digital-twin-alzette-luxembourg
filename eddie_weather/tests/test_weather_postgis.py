@@ -29,7 +29,7 @@ def engine():
     with eng.connect() as conn:
         for table in ("weather_values", "weather_places", "weather_models", "weather_jobs",
                       "weather_station_values", "weather_station_sites", "weather_grid_values",
-                      "weather_grid_cells", "aoi_current", "reach_cache"):
+                      "weather_grid_cells", "weather_areas", "weather_area_parts", "weather_climate", "aoi_current", "reach_cache"):
             conn.execute(sa.text(f"DROP TABLE IF EXISTS {table} CASCADE"))
     yield eng
     eng.dispose()
@@ -207,6 +207,26 @@ def test_the_two_map_layers_are_real_geometries_with_utc_hours(engine):
         # A cell is about 1 km by 1 km.
         size = conn.execute(sa.text(f"SELECT avg(ST_Area(geometry::geography)) / 1e6 FROM {db.GRID_CELLS}")).scalar()
         assert size == pytest.approx(1.0, rel=0.02)
+    # 2026-12-02: the same rain cut to an area of interest, as GeoServer reads it (filter area_key).
+    from shapely.geometry import LineString, mapping
+    band = LineString([(6.02, 49.50), (6.12, 49.62), (6.20, 49.70)]).buffer(0.006)
+    with engine.connect() as raw:
+        conn = raw.execution_options(isolation_level="READ COMMITTED")
+        cut = pipeline.area_parts(conn, band)
+        db.write_area(conn, {"area_key": "aoi-test", "reach_id": "r", "variant_key": "watersheds_500",
+                             "area_km2": cut["area_km2"], "geojson": mapping(cut["area"])}, cut["parts"])
+        conn.commit()
+    with engine.connect() as conn:
+        shown = conn.execute(sa.text(
+            f"SELECT count(*), min(ST_GeometryType(geometry)), min(ST_SRID(geometry)), "
+            f"sum(ST_Area(geometry::geography)) / 1e6 FROM {db.RAIN_MAP_AOI_VIEW} "
+            "WHERE area_key = 'aoi-test' AND time_utc = '2026-11-10 12:00+00'")).one()
+        assert 0 < shown[0] <= cut["cells"] and shown[1] == "ST_MultiPolygon" and shown[2] == 4326
+        assert shown[3] <= cut["area_km2"] * 1.02, "only the parts inside the area"
+        model = conn.execute(sa.text(
+            f"SELECT count(*), sum(ST_Area(geometry::geography)) / 1e6 FROM {db.RAIN_AREAS_AOI_VIEW} "
+            "WHERE area_key = 'aoi-test' AND time_utc = '2026-11-10 12:00+00'")).one()
+        assert 0 < model[0] <= 6 and model[1] == pytest.approx(cut["area_km2"], rel=0.02)
 
 
 def test_the_aoi_follower_answers_like_the_old_one(engine, eddie, places, monkeypatch):
@@ -233,3 +253,15 @@ def test_the_aoi_follower_answers_like_the_old_one(engine, eddie, places, monkey
         raise ImportError("no eddie_aoi")
     monkeypatch.setattr(tasks, "_aoi_area_lonlat", missing)
     assert tasks.derive_precipitation()["status"] == "skipped"
+
+
+def test_the_climate_table_on_postgres(engine):
+    # 2026-12-03: monthly climate sums, written twice (the second replaces the first).
+    months = pd.DataFrame({"model": ["EC_Earth3P_HR"] * 2, "year": [2040, 2040], "month": [1, 2],
+                           "rain_mm": [80.0, 60.0], "temp_c": [3.1, 4.2], "heavy_days": [1, 0], "days": [31, 29]})
+    with engine.begin() as conn:
+        db.ensure_tables(conn)
+        assert db.write_climate(conn, months) == 2
+        assert db.write_climate(conn, months.assign(rain_mm=[90.0, 61.0])) == 2
+        stored = db.read_climate(conn)
+    assert len(stored) == 2 and list(stored["rain_mm"]) == [90.0, 61.0]

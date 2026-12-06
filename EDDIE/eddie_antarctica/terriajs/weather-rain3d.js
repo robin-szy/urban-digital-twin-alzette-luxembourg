@@ -8,6 +8,10 @@
 // hour shown exactly at its middle, as the 2D map shows it). Heights are not to scale.
 //
 // Data: GET <backend>/weather/map/cells.json (eddie_weather), the same numbers as the 2D rain map.
+// Hours still to come are the forecast (2026-12-03), labelled so.
+// Shown only inside the area of interest (2026-12-02): the same area as the buildings (Robin's AOI:
+// the official watersheds along the section + 500 m along the river); a cell partly inside it
+// gets drops on its inside part only, as many as that part's share of the cell.
 // Drawn as two Cesium primitives (the drops as lines, the clouds as soft squares); the fall itself
 // is animated in the shader, so thousands of drops cost no work per frame on the page.
 //
@@ -325,9 +329,28 @@
       vs.replace(/RAIN3D_TIME/g, time).replace(/RAIN3D_BLEND/g, blend);
   }
 
+  // Point in polygons (rings of [lon, lat]; holes after the outer ring), even-odd rule.
+  function inside(polygons, x, y) {
+    var hit = false;
+    for (var p = 0; p < polygons.length; p++) {
+      for (var r = 0; r < polygons[p].length; r++) {
+        var ring = polygons[p][r];
+        for (var i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+          var xi = ring[i][0], yi = ring[i][1], xj = ring[j][0], yj = ring[j][1];
+          if ((yi > y) !== (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) {
+            hit = !hit;
+          }
+        }
+      }
+    }
+    return hit;
+  }
+
   // The drops and clouds of the cells wet in hour a or b (mm per cell index).
   function build(Cesium, data, a, b, grounds) {
     var lons = data.cells.lon, lats = data.cells.lat;
+    var shares = data.cells.share || null; // part of each cell inside the area (2026-12-02)
+    var parts = data.cells.parts || {}; // a cell partly inside: its inside part's outline
     var spacing = data.spacing_km || 1;
     var dLat = spacing / 111.2;
     var cells = [];
@@ -338,9 +361,10 @@
         if (!seen[index]) {
           seen[index] = true;
           var peak = Math.max(a.byCell[index] || 0, b.byCell[index] || 0);
-          if (peak >= MIN_MM) {
-            cells.push({ index: index, a: a.byCell[index] || 0, b: b.byCell[index] || 0, peak: peak });
-            total += peak * DROPS_PER_MM;
+          var share = shares ? shares[index] : 1;
+          if (peak >= MIN_MM && share > 0) {
+            cells.push({ index: index, a: a.byCell[index] || 0, b: b.byCell[index] || 0, peak: peak, share: share });
+            total += peak * DROPS_PER_MM * share;
           }
         }
       });
@@ -349,8 +373,29 @@
       return null;
     }
     var scale = Math.min(1, MAX_DROPS / total);
-    var counts = cells.map(function (cell) { return Math.max(1, Math.round(cell.peak * DROPS_PER_MM * scale)); });
+    // Where each cell's drops fall (lon, lat pairs): anywhere in a whole cell; inside the area's
+    // part of a cell partly inside it (drawn again until inside, the same draws every time).
+    var spots = cells.map(function (cell) {
+      var lon = lons[cell.index], lat = lats[cell.index];
+      var dLon = spacing / (111.2 * Math.cos(lat * Math.PI / 180));
+      var n = Math.max(1, Math.round(cell.peak * DROPS_PER_MM * cell.share * scale));
+      var outline = parts[String(cell.index)];
+      var out = [];
+      for (var tries = 0; out.length < 2 * n && tries < 12 * n; tries++) {
+        var seed = cell.index * 997 + tries * 7.31;
+        var x = lon + (random(seed) - 0.5) * dLon;
+        var y = lat + (random(seed + 1.7) - 0.5) * dLat;
+        if (!outline || inside(outline, x, y)) {
+          out.push(x, y);
+        }
+      }
+      return out;
+    });
+    var counts = spots.map(function (s) { return s.length / 2; });
     var drops = counts.reduce(function (s, n) { return s + n; }, 0);
+    if (!drops) {
+      return null;
+    }
 
     var dropPositions = new Float64Array(drops * 12);
     var dropInfo = new Float32Array(drops * 16);
@@ -365,10 +410,14 @@
       var dLon = spacing / (111.2 * Math.cos(lat * Math.PI / 180));
       var ground = grounds(cell.index, lon, lat);
       var n = counts[c];
+      var spot = spots[c];
+      var sumX = 0, sumY = 0;
       for (var k = 0; k < n; k++, d++) {
         var seed = cell.index * 997 + k * 7.31;
-        var x = lon + (random(seed) - 0.5) * dLon;
-        var y = lat + (random(seed + 1.7) - 0.5) * dLat;
+        var x = spot[2 * k];
+        var y = spot[2 * k + 1];
+        sumX += x;
+        sumY += y;
         var phase = random(seed + 3.1);
         var speed = 1.1 + 0.4 * random(seed + 5.3);
         var rank = (k + 0.5) / n * cell.peak;
@@ -380,11 +429,13 @@
         dropIndices.set([d * 4, d * 4 + 1, d * 4 + 2, d * 4 + 1, d * 4 + 3, d * 4 + 2], d * 6);
       }
       // The cloud: a soft square about three cells wide, a little above the drops' start, shifted
-      // and sized a little at random so the puffs merge into one uneven layer.
+      // and sized a little at random so the puffs merge into one uneven layer; over the drops (the
+      // inside part of a cell partly in the area), a little smaller where only a part rains.
       var height = ground + CLOUD_M + 60 + random(cell.index + 0.9) * 300;
-      var half = 1.5 * (0.85 + 0.3 * random(cell.index + 2.2));
-      var cx = lon + (random(cell.index + 4.4) - 0.5) * 0.5 * dLon;
-      var cy = lat + (random(cell.index + 6.6) - 0.5) * 0.5 * dLat;
+      var half = (cell.share < 1 ? 0.9 + 0.6 * cell.share : 1.5) * (0.85 + 0.3 * random(cell.index + 2.2));
+      var mx = n ? sumX / n : lon, my = n ? sumY / n : lat;
+      var cx = mx + (random(cell.index + 4.4) - 0.5) * 0.5 * dLon * cell.share;
+      var cy = my + (random(cell.index + 6.6) - 0.5) * 0.5 * dLat * cell.share;
       var corners = [[-1, -1, 0, 0], [1, -1, 1, 0], [1, 1, 1, 1], [-1, 1, 0, 1]];
       corners.forEach(function (corner, j) {
         toEcef(cx + corner[0] * half * dLon, cy + corner[1] * half * dLat, height, cloudPositions, c * 12 + j * 3);
@@ -435,13 +486,21 @@
   var failed = {}; // request -> time of the failure, not asked again for a minute
   var liveLoaded = 0;
 
-  // Where the rain is shown (2026-11-30): the current AOI section and everything upstream of it
-  // (default), or the whole basin. Kept by eddie_weather for every viewer; asked again every 15 s,
-  // so a section switched in the AOI panel (or the choice made on another screen) is followed.
+  // Where the rain is shown (2026-12-02): the current area of interest, the same as the buildings
+  // (until then the AOI section and everything upstream, or the whole basin, by choice). Asked
+  // again every 15 s, so a section switched in the AOI panel is followed.
   var area = null;
   var areaAsked = 0;
   var AREA_REFRESH_MS = 15000;
-  var areaSelect = null;
+  var areaText = null;
+
+  function areaLabel(a) {
+    if (!a || a.mode !== "aoi") {
+      return "the whole basin" + (a && a.note ? " (" + a.note + ")" : "");
+    }
+    return a.label + " - area of interest, " + (a.area_km2 != null ? a.area_km2 + " km², " : "") +
+      "official watersheds + 500 m along the river" + (a.degraded ? " (stand-in area: " + (a.note || "") + ")" : "");
+  }
 
   function applyArea(next) {
     if (!next || !next.key) {
@@ -455,8 +514,8 @@
       shown = null;
     }
     area = next;
-    if (areaSelect && areaSelect.value !== next.mode) {
-      areaSelect.value = next.mode;
+    if (areaText) {
+      areaText.textContent = "Rain shown for: " + areaLabel(next);
     }
   }
 
@@ -468,31 +527,11 @@
     fetch(BACKEND_URL + "/weather/rain-area.json", { cache: "no-store" })
       .then(function (response) { return response.ok ? response.json() : null; })
       .then(function (next) {
-        // An older backend without the choice: the whole basin.
+        // An older backend without it: the whole basin.
         applyArea(next || { mode: "basin", key: "basin", label: "whole basin" });
       })
       .catch(function () {
         applyArea(area || { mode: "basin", key: "basin", label: "whole basin" });
-      });
-  }
-
-  function chooseArea(mode) {
-    fetch(BACKEND_URL + "/weather/rain-area.json", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ mode: mode })
-    })
-      .then(function (response) { return response.json(); })
-      .then(function (next) {
-        applyArea(next);
-        areaAsked = Date.now();
-        // The 2D rain layer follows: the map loads its view again with the new area.
-        if (window.AlzetteTwin && typeof window.AlzetteTwin.reloadRain === "function") {
-          window.AlzetteTwin.reloadRain();
-        }
-      })
-      .catch(function () {
-        note("Falling rain: the choice could not be saved (backend not reachable).");
       });
   }
 
@@ -720,23 +759,41 @@
     var heavy = hour.mm.filter(function (v) { return v >= 10; }).length;
     var from = localHour(hour.ms), to = localHour(hour.ms + 3600000);
     if (from === to) {
-      to += " (clocks back one hour)";  // the last Sunday of October: 02:00 summer time to 02:00 winter time
+      // The last Sunday of October: the clocks go back from 03:00 summer time to 02:00 winter time.
+      from += " summer time";
+      to += " winter time";
     }
     var model = hour.source === "model";
     var when = "Falling rain, " + localDate(hour.ms) + " " + from + "–" + to + " (Luxembourg)" +
       (answer.live ? ", newest hour" : "");
-    var source = model
-      ? " Model rain (ERA5" + (hour.quality === "provisional" ? " / forecast" : "") +
-        "), one value per sub-catchment: not measured."
-      : " Measured by the 30 ASTA stations.";
+    // 2026-12-03: an hour still to come is the forecast (DWD ICON via Open-Meteo, about 7 days
+    // ahead); a past hour without stations is the model rain (ERA5, or ICON until ERA5 has it).
+    var source = hour.forecast
+      ? " Forecast rain (DWD ICON via Open-Meteo), one value per sub-catchment: forecast, not measured."
+      : model
+        ? " Model rain (" + (hour.quality === "provisional" ? "DWD ICON until ERA5 has it" : "ERA5") +
+          "), one value per sub-catchment: not measured."
+        : " Measured by the 30 ASTA stations.";
     if (answer.area && answer.area.label) {
-      source = " Shown for " + answer.area.label + "." + source;
+      source = " Shown for " + answer.area.label + (answer.area.mode === "aoi" ? " (area of interest)" : "") +
+        "." + source;
     }
     if (!wet) {
       return when + ": dry." + source;
     }
-    return when + ": " + wet + " of " + answer.cells.lon.length + " km² cells wet, up to " + max.toFixed(1) +
-      " mm/h (" + className(max) + ")" + (heavy ? ", heavy over " + heavy + " km²" : "") + "." + source +
+    // Areas in km²: a cell partly in the area counts with its part inside (2026-12-02).
+    var shares = answer.cells.share;
+    function km2(indices) {
+      var sum = 0;
+      indices.forEach(function (index) { sum += shares ? shares[index] : 1; });
+      return sum * Math.pow(answer.spacing_km || 1, 2);
+    }
+    var all = shares ? km2(shares.map(function (_, index) { return index; })) : answer.cells.lon.length;
+    var wetKm2 = km2(hour.i);
+    var heavyKm2 = km2(hour.i.filter(function (index, j) { return hour.mm[j] >= 10; }));
+    return when + ": wet over " + wetKm2.toFixed(wetKm2 < 10 ? 1 : 0) + " of " + all.toFixed(all < 10 ? 1 : 0) +
+      " km², up to " + max.toFixed(1) + " mm/h (" + className(max) + ")" +
+      (heavy ? ", heavy over " + heavyKm2.toFixed(heavyKm2 < 10 ? 1 : 0) + " km²" : "") + "." + source +
       " More drops = more rain; heights not to scale.";
   }
 
@@ -879,35 +936,204 @@
     });
     label.appendChild(checkbox);
     label.appendChild(document.createTextNode("Falling rain in 3D"));
-    // The area the rain is shown for: the 2D layer and the drops follow it.
-    var areaRow = document.createElement("label");
-    areaRow.style.display = "flex";
-    areaRow.style.alignItems = "center";
-    areaRow.style.gap = "6px";
+    // The area the rain is shown for (the AOI panel chooses it): the 2D layer and the drops follow it.
+    var areaRow = document.createElement("div");
+    areaRow.id = "eddie-rain-area";
     areaRow.style.margin = "4px 0";
-    areaRow.appendChild(document.createTextNode("Rain shown for"));
-    areaSelect = document.createElement("select");
-    areaSelect.id = "eddie-rain-area";
-    [["upstream", "Section and upstream"], ["basin", "Whole basin"]].forEach(function (option) {
-      var o = document.createElement("option");
-      o.value = option[0];
-      o.textContent = option[1];
-      areaSelect.appendChild(o);
-    });
-    areaSelect.value = area ? area.mode : "upstream";
-    areaSelect.title = "Section and upstream: the rain that can reach the river at the AOI section " +
-      "(its sub-catchments and everything upstream). Whole basin: all the rain, to compare.";
-    areaSelect.addEventListener("change", function () {
-      chooseArea(areaSelect.value);
-    });
-    areaRow.appendChild(areaSelect);
+    areaRow.title = "The rain is shown only inside the area of interest chosen in the AOI panel, the same " +
+      "area as the buildings: no rain upstream or outside it.";
+    areaText = areaRow;
+    areaRow.textContent = "Rain shown for: " + (area ? areaLabel(area) : "...");
     box.appendChild(areaRow);
     noteElement = document.createElement("div");
     noteElement.id = "eddie-rain3d-note";
     noteElement.textContent = lastNote;
     box.insertBefore(label, areaRow);
     box.appendChild(noteElement);
+    box.appendChild(climateSection());
     info.parentNode.insertBefore(box, info.nextSibling);
+  }
+
+  // Climate around 2050 (2026-12-03): how much wetter or drier, and warmer, the seasons get in the
+  // basin - averages of climate models (GET /weather/climate.json), not the weather of any day.
+  var SEASON_NAMES = { winter: "Winter (Dec-Feb)", spring: "Spring", summer: "Summer", autumn: "Autumn", year: "Whole year" };
+  var climateBox = null;
+  var climateData = null;
+  var climateWindow = "2036-2049";
+
+  function signed(value, unit) {
+    if (value === null || value === undefined) {
+      return "-";
+    }
+    return (value > 0 ? "+" : value < 0 ? "−" : "±") + Math.abs(value) + unit;
+  }
+
+  function climateSection() {
+    var details = document.createElement("details");
+    details.id = "eddie-climate-2050";
+    details.style.marginTop = "6px";
+    var summary = document.createElement("summary");
+    summary.textContent = "Climate around 2050 (scenario)";
+    summary.style.cursor = "pointer";
+    summary.style.fontWeight = "600";
+    details.appendChild(summary);
+    climateBox = document.createElement("div");
+    climateBox.style.marginTop = "4px";
+    climateBox.textContent = "Open to load.";
+    details.appendChild(climateBox);
+    details.addEventListener("toggle", function () {
+      if (details.open) {
+        loadClimate();
+      }
+    });
+    return details;
+  }
+
+  function loadClimate() {
+    if (climateData && climateData.status === "ready") {
+      renderClimate();
+      return;
+    }
+    climateBox.textContent = "Loading the climate scenario…";
+    fetch(BACKEND_URL + "/weather/climate.json", { cache: "no-store" })
+      .then(function (response) { return response.ok ? response.json() : null; })
+      .then(function (data) {
+        climateData = data;
+        renderClimate();
+      })
+      .catch(function () {
+        climateBox.textContent = "The climate scenario could not be loaded (backend not reachable).";
+      });
+  }
+
+  // A table cell: a main line and, smaller below it, a second one (the models' range).
+  function cell(row, text, head, small) {
+    var td = document.createElement(head ? "th" : "td");
+    td.textContent = text;
+    td.style.padding = "2px 3px";
+    td.style.textAlign = head ? "left" : "right";
+    td.style.verticalAlign = "top";
+    if (small) {
+      var sub = document.createElement("div");
+      sub.textContent = small;
+      sub.style.fontSize = "0.8em";
+      sub.style.opacity = "0.75";
+      sub.style.fontWeight = "normal";
+      td.appendChild(sub);
+    }
+    row.appendChild(td);
+    return td;
+  }
+
+  function rangeText(spread, unit) {
+    if (!spread || spread.low === null || spread.low === undefined) {
+      return "";
+    }
+    return signed(spread.low, "") + " to " + signed(spread.high, unit);
+  }
+
+  function renderClimate() {
+    var data = climateData;
+    climateBox.textContent = "";
+    if (!data || data.status === "not_loaded") {
+      climateBox.textContent = "Not loaded yet: the twin fetches the climate models once (a few minutes, " +
+        "started when the worker starts and every night at 05:25). Loaded: " + (data ? data.loaded : "?") + ".";
+      return;
+    }
+    var intro = document.createElement("div");
+    intro.textContent = "Change from " + data.baseline + ": median of " + data.models.length +
+      " climate models, their range below it. Averages over many years for the whole basin, not the weather of any day.";
+    climateBox.appendChild(intro);
+    var pick = document.createElement("select");
+    pick.id = "eddie-climate-window";
+    ["2021-2035", "2036-2049"].forEach(function (name) {
+      var option = document.createElement("option");
+      option.value = name;
+      option.textContent = name === "2036-2049" ? "Around 2050 (2036-2049)" : "Soon (2021-2035)";
+      pick.appendChild(option);
+    });
+    pick.value = climateWindow;
+    pick.style.margin = "4px 0";
+    pick.addEventListener("change", function () {
+      climateWindow = pick.value;
+      renderClimate();
+    });
+    climateBox.appendChild(pick);
+    var table = document.createElement("table");
+    table.style.borderCollapse = "collapse";
+    table.style.fontSize = "0.9em";
+    table.style.width = "100%";
+    var head = document.createElement("tr");
+    cell(head, "Season", true, "rain " + data.baseline);
+    cell(head, "Rain", true);
+    cell(head, "Temp.", true);
+    cell(head, "Days ≥ " + data.heavy_mm + " mm", true);
+    table.appendChild(head);
+    data.seasons.forEach(function (season) {
+      var row = document.createElement("tr");
+      var ref = season.reference && season.reference.rain_mm;
+      cell(row, SEASON_NAMES[season.season] || season.season, true,
+           ref && ref.median !== null ? ref.median + " mm" : "");
+      var w = (season.windows || []).filter(function (x) { return x.window === climateWindow; })[0];
+      if (!w || !w.available) {
+        cell(row, "-");
+        cell(row, "-");
+        cell(row, "-");
+      } else {
+        cell(row, signed(w.rain_change_pct.median, " %"), false, rangeText(w.rain_change_pct, " %"));
+        cell(row, signed(w.temp_change_c.median, " °C"), false, rangeText(w.temp_change_c, " °C"));
+        cell(row, signed(w.heavy_days_change.median, ""), false, rangeText(w.heavy_days_change, ""));
+      }
+      table.appendChild(row);
+    });
+    climateBox.appendChild(table);
+    climateBox.appendChild(decadeChart(data.decades || []));
+    var notes = document.createElement("div");
+    notes.style.marginTop = "4px";
+    notes.textContent = "Scenario: " + data.scenario + ". Point: " + data.point + ". Rain: change of the season's " +
+      "total; the models agree on warming far more than on rain - read the range. " +
+      (data.status === "partial" ? "Still loading (" + data.loaded + "): numbers may change. " : "") +
+      data.attribution + ".";
+    climateBox.appendChild(notes);
+  }
+
+  // Yearly rain per decade (median of the models, bar; their range, line) and temperature (label).
+  function decadeChart(decades) {
+    var ns = "http://www.w3.org/2000/svg";
+    var width = 300, height = 120, pad = 22;
+    var svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 " + width + " " + height);
+    svg.setAttribute("width", "100%");
+    svg.setAttribute("role", "img");
+    svg.setAttribute("aria-label", "Yearly rain and temperature per decade, climate models");
+    if (!decades.length) {
+      return svg;
+    }
+    var top = Math.max.apply(null, decades.map(function (d) { return d.rain_mm.high || d.rain_mm.median || 0; })) * 1.05;
+    var step = (width - 2 * pad) / decades.length;
+    function y(mm) { return height - pad - (mm / top) * (height - 2 * pad); }
+    function add(tag, attrs, text) {
+      var el = document.createElementNS(ns, tag);
+      Object.keys(attrs).forEach(function (k) { el.setAttribute(k, attrs[k]); });
+      if (text) {
+        el.textContent = text;
+      }
+      svg.appendChild(el);
+      return el;
+    }
+    add("text", { x: pad, y: 10, "font-size": 9, fill: "currentColor" }, "Rain per year (mm) and mean temperature, per decade");
+    decades.forEach(function (d, i) {
+      var x = pad + i * step + step * 0.2, w = step * 0.6;
+      var future = parseInt(d.decade, 10) >= 2020;
+      add("rect", { x: x, y: y(d.rain_mm.median), width: w, height: Math.max(0, height - pad - y(d.rain_mm.median)),
+                    fill: future ? "#d08c3c" : "#4a86c5", opacity: 0.8 });
+      add("line", { x1: x + w / 2, x2: x + w / 2, y1: y(d.rain_mm.low), y2: y(d.rain_mm.high),
+                    stroke: "currentColor", "stroke-width": 1 });
+      add("text", { x: x + w / 2, y: height - pad + 10, "font-size": 8, "text-anchor": "middle", fill: "currentColor" }, d.decade);
+      add("text", { x: x + w / 2, y: y(d.rain_mm.high) - 3, "font-size": 8, "text-anchor": "middle", fill: "currentColor" },
+          d.temp_c.median + "°");
+    });
+    return svg;
   }
 
   function setEnabled(on) {

@@ -43,7 +43,8 @@ def test_unregistered_dataset_is_rejected_with_the_registered_names():
         ("flood_zones", "watersheds_500"),
         ("addresses", "watersheds_500"),
         ("water_gauges", "buffer_1000"),
-        ("precipitation", "watersheds_gauged"),
+        # Lagloire, 2026-12-02: the rain in the same area as the buildings (was watersheds_gauged).
+        ("precipitation", "watersheds_500"),
         ("water_clip", "corridor_500"),
         ("dem_build", ENVELOPE),
         ("dem_publish", "watersheds_500"),
@@ -122,9 +123,10 @@ def test_degraded_resolution_names_both_variants_and_the_reason(conn, reach):
     result = resolve(conn, "precipitation", reach.reach_id, registry=default_registry())
 
     assert result.degraded is True
-    assert result.requested == "watersheds_gauged"
+    # Lagloire, 2026-12-02: precipitation is on the official watersheds (was watersheds_gauged).
+    assert result.requested == "watersheds"
     assert result.actual == "buffer"
-    assert result.variant_key == "watersheds_gauged"
+    assert result.variant_key == "watersheds_500"
     assert "has not been supplied" in result.degraded_reason
 
 
