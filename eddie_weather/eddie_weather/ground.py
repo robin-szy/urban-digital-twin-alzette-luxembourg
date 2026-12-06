@@ -123,7 +123,7 @@ def snow_state(conn, weights: Mapping[str, float], day: dt.date) -> dict:
     threshold = hydro.SNOW_THRESHOLD_SHARE * max(10.0, hydro.mean_yearly_snowfall(both["rain"], both["temp"]))
     run = hydro.cemaneige(hydro.SNOW_TYPICAL, both["rain"].to_numpy(), both["temp"].to_numpy(), threshold)
     return {"status": "estimate", "mm": round(float(run.pack[-1]), 1),
-            "source": "estimate (snow routine with its usual settings, river model not tuned yet)"}
+            "source": "estimated with the snow routine's usual settings, the river model is not tuned yet"}
 
 
 def air_state(conn, weights: Mapping[str, float], day: dt.date) -> dict:
@@ -140,8 +140,10 @@ def describe(soil: dict, snow: dict, air: dict) -> str:
     parts = []
     if soil.get("status") == "ok":
         when = "" if soil.get("as_of_day_shown") else f", as of {soil['as_of']}"
+        years = soil.get("reference_years", 0)
+        reference = soil["reference"] if years >= 30 else f"the {years} years of {soil['reference']} stored so far"
         parts.append(f"Ground: {soil['class']} for the time of year (soil water {soil['mm']:.0f} mm, "
-                     f"{_ordinal(soil['percentile'])} percentile of {soil['reference']}{when}).")
+                     f"{_ordinal(soil['percentile'])} percentile of {reference}{when}).")
     elif soil.get("status") == "not_enough_history":
         parts.append(f"Ground: soil water {soil['mm']:.0f} mm (as of {soil['as_of']}); compared with the usual once "
                      f"more reference years are stored ({soil.get('reference_years', 0)} of 30 so far).")
@@ -149,7 +151,7 @@ def describe(soil: dict, snow: dict, air: dict) -> str:
         parts.append("Ground: no soil moisture stored for this day yet.")
     if snow.get("status") in ("ok", "estimate"):
         mm = snow["mm"]
-        parts.append("No snow." if mm < 0.5 else f"Snow on the ground: {mm:.0f} mm of water ({snow['source']}).")
+        parts.append("No snow." if mm < 1.0 else f"Snow on the ground: {mm:.0f} mm of water ({snow['source']}).")
     if air.get("status") == "ok":
         parts.append(f"Air {air['mean_c']:.0f} °C (from {air['min_c']:.0f} to {air['max_c']:.0f}).")
     return " ".join(parts)

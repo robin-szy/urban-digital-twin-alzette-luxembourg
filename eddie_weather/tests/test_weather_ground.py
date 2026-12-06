@@ -84,7 +84,18 @@ def test_snow_estimate_and_air(conn):
     air = ground.air_state(conn, weights, dt.date(2026, 1, 10))
     assert air == {"status": "ok", "mean_c": -5.0, "min_c": -5.0, "max_c": -5.0}
     line = ground.ground(conn, weights, dt.date(2026, 1, 10))["text"]
-    assert "Snow on the ground" in line and "estimate" in line and "Air -5 °C" in line
+    assert "Snow on the ground" in line and "estimated" in line and "Air -5 °C" in line and "((" not in line
+
+
+def test_the_line_names_how_many_reference_years_it_used():
+    soil = {"status": "ok", "class": "drier than usual", "mm": 318.0, "percentile": 16, "reference": "1991-2020",
+            "reference_years": 11, "as_of": "2026-12-01", "as_of_day_shown": False}
+    line = ground.describe(soil, {"status": "estimate", "mm": 0.6, "source": "x"}, {"status": "no_data"})
+    assert "16th percentile of the 11 years of 1991-2020 stored so far, as of 2026-12-01" in line
+    assert "No snow." in line, "under 1 mm of water is no snow"
+    full = ground.describe(dict(soil, reference_years=30, as_of_day_shown=True), {"status": "ok", "mm": 12.0, "source": "y"},
+                           {"status": "no_data"})
+    assert "16th percentile of 1991-2020)." in full and "Snow on the ground: 12 mm of water (y)." in full
 
 
 def test_the_river_models_snow_is_used_once_it_runs(conn):
