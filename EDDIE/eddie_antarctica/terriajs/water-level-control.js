@@ -51,7 +51,13 @@
     "aoi-centerline": false, "aoi-watersheds": false,
     // 2026-12-02: the secondary rivers and streams (yellow lines with their names), display only. On
     // with the river (Casual "Show river" switches both); left out by the backend without its data.
-    "secondary-rivers": true };
+    "secondary-rivers": true,
+    // 2026-12-05 (user request): the trees of the buildings' area (ACT LiDAR 2024 trees, 3D crowns and
+    // trunks), in the Buildings section; off by default; left out by the backend without its data.
+    trees: false };
+  // 2026-12-05 (user request): the trees inside the area of interest (default) or, with the AOI
+  // category's "ignore the AOI" button, all the trees in the rectangle around it ("trees.all").
+  var treesAll = false;
   // Refresh number of the day replay's rainfall, raised once its interpolation has been computed.
   var rainVersion = 0;
   // The 3D water surface (and its arrows) shown; hidden without reloading anything.
@@ -230,6 +236,9 @@
     var layerKinds = Object.keys(mapLayers).filter(function (kind) { return mapLayers[kind]; }).map(function (kind) {
       if (kind === "fees" && feesVersion) {
         return "fees." + feesVersion;  // a new result (or reach) gets a new init URL
+      }
+      if (kind === "trees" && treesAll) {
+        return "trees.all";
       }
       return kind === "rain" && rainVersion ? "rain." + rainVersion : kind;
     });
@@ -2090,6 +2099,17 @@
           ui.secondaryRivers.disabled = riversMissing;
           ui.secondaryRivers.parentNode.title = riversMissing ? "Unavailable: the secondary rivers' data file is missing." : "";
         }
+        // Trees: the same, for data/raw/Trees/ACT2024_LiDAR_Trees_points.gpkg.
+        if (ui.trees) {
+          var treesMissing = data.trees === false;
+          ui.trees.disabled = treesMissing;
+          if (ui.treesAll) {
+            ui.treesAll.disabled = treesMissing;
+          }
+          ui.trees.parentNode.title = treesMissing ?
+            "Unavailable: the trees' data file is missing (./start.sh downloads it; see data/README.md)." :
+            "Trees detected in the LiDAR 2024 survey (ACT), inside the area of interest (see its \"ignore the AOI\" button).";
+        }
         showZoneLegend(data.flood_zone_style);
         if (!replayDate) {
           // The note is shown only while there is really no live rainfall; it is cleared as soon as there is.
@@ -2380,7 +2400,8 @@
     var state = layerState();
     var boxes = {
       rain: [state.rain], river: [state.river], buildings: [state.buildings], zones: [state.zones],
-      streets: [showNames.streets], other: [showNames.other], "secondary-rivers": [mapLayers["secondary-rivers"]]
+      streets: [showNames.streets], other: [showNames.other], "secondary-rivers": [mapLayers["secondary-rivers"]],
+      trees: [mapLayers.trees]
     };
     Object.keys(layerBoxes).forEach(function (key) {
       if (boxes[key] && layerBoxes[key].checked !== boxes[key][0]) {
@@ -3032,6 +3053,18 @@
     });
     parent.appendChild(centerline.label);
     parent.appendChild(watersheds.label);
+    // The 3D trees (Buildings section) are cut to the area of interest; this loads all the trees
+    // around it instead (the rectangle around the area, plus 1 km). Only matters with the trees shown.
+    var treesAllBox = checkbox("water-level-control-aoi-trees-all", "Trees: ignore the AOI (all around it)", function (checked) {
+      treesAll = checked;
+      if (mapLayers.trees) {
+        reloadView();
+      }
+    });
+    treesAllBox.label.title = "Off: the 3D trees inside the area of interest. On: all the trees in the rectangle " +
+      "around it plus 1 km (about 3 times as many; the first time takes about a minute).";
+    ui.treesAll = treesAllBox.box;
+    parent.appendChild(treesAllBox.label);
 
     ui.loadAoiReaches = loadReaches;
     loadReaches();
@@ -3851,6 +3884,25 @@
       legend.appendChild(item);
     });
     layers.appendChild(legend);
+    // 2026-12-05 (user request): the trees of the same area as the buildings (map layer "trees").
+    var trees = checkbox("water-level-control-layer-trees", "3D trees (LiDAR 2024)", function (checked) {
+      toggleMapLayer("trees", checked);
+    });
+    trees.box.checked = mapLayers.trees;
+    layerBoxes.trees = trees.box;
+    ui.trees = trees.box;
+    layers.appendChild(trees.label);
+    var treeLegend = element("div", "wl-legend");
+    treeLegend.id = "water-level-control-trees-legend";
+    [["#2f5d2f", "conifer"], ["#4f9a3a", "deciduous"], ["#7a3b3b", "deciduous, red foliage"], ["#8a8f4a", "other"]].forEach(function (entry) {
+      var item = element("span");
+      var swatch = element("span", "wl-swatch");
+      swatch.style.background = entry[0];
+      item.appendChild(swatch);
+      item.appendChild(document.createTextNode(entry[1]));
+      treeLegend.appendChild(item);
+    });
+    layers.appendChild(treeLegend);
 
     // Digital Twin date (date-selector.js: load a day's precipitation and water level): its box is
     // moved into a collapsible section of the Time category instead of floating on its own.

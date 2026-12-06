@@ -48,6 +48,10 @@ MAP_LAYER_KINDS = {"rain", "fees"} | {f"zones-{name}" for name in FLOOD_ZONE_STY
 # display only; left out of the init files while their data file is missing.
 SECONDARY_RIVERS_KIND = "secondary-rivers"
 MAP_LAYER_KINDS.add(SECONDARY_RIVERS_KIND)
+# 2026-12-05 (user request): the trees of the 3D buildings' area (eddie_buildings.trees, ACT
+# LiDAR 2024 trees as 3D Tiles), display only; left out while their data file is missing.
+TREES_KIND = "trees"
+MAP_LAYER_KINDS.add(TREES_KIND)
 # AOI change (Robin, 2026-11-25): the current reach's centerline and area, toggled in the
 # panel's "Area of interest" category (layer kind -> items of (suffix, variant_key, name, style);
 # variant_key None = the area the modules compute over, "tributaries" = the tributaries layer).
@@ -681,6 +685,23 @@ def _water_surface_init(
             "url": url_for("eddie_buildings.secondary_rivers_czml", aoi=reach, _external=True),
         })
         workbench.append(rivers_id)
+    if TREES_KIND in map_layers and _trees_available():
+        # The current reach's trees; the tileset URL names the reach and the data's version.
+        trees_url = _trees_tileset_url()
+        if trees_url:
+            trees_scope = getattr(g, "trees_scope", "aoi")
+            trees_id = f"alzette-trees-{trees_scope}-{_current_reach_id()}"
+            catalog.append({
+                "id": trees_id,
+                "type": "3d-tiles",
+                "name": "Trees (LiDAR 2024, ACT, data.public.lu)" +
+                        (", all around the area of interest" if trees_scope == "all" else ""),
+                "url": trees_url,
+                "shadows": "NONE",
+                "description": "Trees detected in the LiDAR 2024 survey (ACT, CC0), in the same area as the "
+                               "3D buildings: height and crown width measured, type classified automatically.",
+            })
+            workbench.append(trees_id)
     shown_aoi = set()
     for kind, items in AOI_MAP_LAYERS.items():
         if kind not in map_layers:
@@ -1019,7 +1040,8 @@ def terria_water_init_with_layers(kinds: str, rest: str) -> ResponseValue:
     """
     Any Terria init file above (also with the other prefixes), with map layers added: rain,
     zones-hq10 / zones-hq100 / zones-hqextreme (official flood zones), fees (water-fee model) and
-    secondary-rivers (secondary rivers and streams, display only).
+    secondary-rivers (secondary rivers and streams, display only) and trees (the trees of the area of
+    interest, display only; "trees.all": all the trees in the rectangle around it).
 
     Example: /terria-water-init/layers/rain,zones-hq100/level/120/140/90.json
     "rain.<n>" is rain with a refresh number: a day replay's rainfall is loaded again under a new id
@@ -1034,6 +1056,8 @@ def terria_water_init_with_layers(kinds: str, rest: str) -> ResponseValue:
                 g.rain_version = version
             if name == "fees" and version.isalnum():  # AOI change: see _fees_version
                 g.fees_version = version
+            if name == TREES_KIND and version == "all":  # "trees.all": the AOI button "ignore the AOI"
+                g.trees_scope = "all"
     adapter = current_app.url_map.bind_to_environ(request.environ)
     endpoint, args = adapter.match(f"/terria-water-init/{rest}", method="GET")
     return current_app.view_functions[endpoint](**args)
@@ -1056,6 +1080,8 @@ def map_layers_status() -> ResponseValue:
                     # 2026-12-02: whether the secondary rivers' data file is there, and the flood
                     # zones' style (the map's legends take the colour from here).
                     "secondary_rivers": _secondary_rivers_available(),
+                    # 2026-12-05: whether the trees' data file is there.
+                    "trees": _trees_available(),
                     "flood_zone_style": FLOOD_ZONE_STYLE})
 
 
@@ -1066,6 +1092,29 @@ def _secondary_rivers_available() -> bool:
     except ImportError:
         return False
     return secondary_rivers.available()
+
+
+def _trees_available() -> bool:
+    """True when the trees' data file is there (eddie_buildings installed)."""
+    try:
+        from eddie_buildings import trees  # pylint: disable=import-outside-toplevel
+    except ImportError:
+        return False
+    return trees.available()
+
+
+def _trees_tileset_url() -> str | None:
+    """URL of the current reach's trees tileset (built in the background the first time)."""
+    try:
+        from eddie_buildings import trees  # pylint: disable=import-outside-toplevel
+
+        scope = getattr(g, "trees_scope", "aoi")
+        reach, version = trees.current(scope)
+        trees.prepare(reach, scope)
+    except Exception:  # pylint: disable=broad-except  # no reach or no data: no layer
+        current_app.logger.exception("Trees layer unavailable")
+        return None
+    return url_for("eddie_buildings.trees_tileset", reach=str(reach), scope=scope, version=version, _external=True)
 
 
 def _fees_version() -> str | None:

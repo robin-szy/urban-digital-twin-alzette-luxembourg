@@ -446,6 +446,15 @@ def current_status():
                         "label": "3D buildings", "state": state, "note": None})
     except Exception:  # pylint: disable=broad-except  # plugin absent or reach unknown: no line
         log.exception("3D buildings status unavailable")
+    # The trees of the same area (eddie_buildings.trees, when their data is there): prepared on disk
+    # in the background too, so the trees layer loads at once when it is switched on; no status line.
+    try:
+        from eddie_buildings import trees
+
+        if trees.available() and not trees.is_prepared(reach.reach_id):
+            trees.prepare(reach.reach_id)
+    except Exception:  # pylint: disable=broad-except
+        log.exception("Trees preparation unavailable")
     version = hashlib.md5(
         (reach.reach_id + "|" + "|".join(f"{m['task_id']}:{m['state']}" for m in modules)).encode()
     ).hexdigest()[:10]

@@ -103,7 +103,7 @@ BASE_SMOOTHING_M = float(os.environ.get("REM_BASE_SMOOTHING_M", "15"))
 MIN_RISE_M = float(os.environ.get("REM_MIN_RISE_M", "0.15"))
 
 # Version of the cached REM, rebuilt when it changes.
-REM_VERSION = 2
+REM_VERSION = 3  # 3: rem.tif covers the computation grid's window only (2026-12-05)
 
 # Version of the REM level meshes, in the level urls, so browsers do not reuse an older mesh.
 REM_FORMAT = "r1"
@@ -162,6 +162,11 @@ def _isotonic(values: np.ndarray) -> np.ndarray:
     return np.repeat(means, sizes)
 
 
+def _in_dem(window: rasterio.windows.Window, area: rasterio.windows.Window) -> rasterio.windows.Window:
+    """A window relative to the computation grid's window (area) as a window of the whole DEM."""
+    return rasterio.windows.Window(area.col_off + window.col_off, area.row_off + window.row_off, window.width, window.height)
+
+
 def _base_profile() -> pd.DataFrame:
     """
     The base surface at every centreline() point (see the module docstring).
@@ -173,8 +178,11 @@ def _base_profile() -> pd.DataFrame:
     """
     points = centreline().copy()
     channel = gpd.GeoSeries([river_channel()], crs=2169).to_crs(dem_grid()["crs"]).iloc[0]
+    area = dem_grid()["window"]
     with rasterio.open(TERRAIN_DEM) as dem:
-        transform, shape = dem.transform, dem.shape
+        # The computation grid's window of the DEM only (2026-12-05: the national DEM is 114 617
+        # pixels wide); rows and cols below are relative to it.
+        transform, shape = dem.window_transform(area), (int(area.height), int(area.width))
         step = abs(transform.a)
         offsets = np.arange(-BASE_SEARCH_M, BASE_SEARCH_M + step / 2, step)
         # Across the river: left of the downstream direction.
@@ -194,7 +202,7 @@ def _base_profile() -> pd.DataFrame:
             if not here.any():
                 continue
             window = rasterio.windows.Window(0, start, shape[1], count)
-            heights = dem.read(1, window=window, masked=True).astype("float32").filled(np.nan)
+            heights = dem.read(1, window=_in_dem(window, area), masked=True).astype("float32").filled(np.nan)
             channel_cells = features.rasterize([(channel, 1)], out_shape=heights.shape,
                                                transform=rasterio.windows.transform(window, transform),
                                                fill=0, dtype="uint8", all_touched=True).astype(bool)
@@ -278,9 +286,14 @@ def build(force: bool = False) -> pathlib.Path:
         channel_xy = profile[["cx", "cy"]].to_numpy()
         rivers = list(dict.fromkeys(profile["river"]))
 
+        area = dem_grid()["window"]
         with rasterio.open(TERRAIN_DEM) as dem:
+            # rem.tif covers the computation grid's window of the DEM, at the DEM's resolution
+            # (2026-12-05: it was the whole DEM, 18.8 billion pixels for the national DEM); its origin
+            # is the grid's, which rem_grid and _rem_grid_uncached rely on.
             meta = dem.meta.copy()
-            transform, shape, crs = dem.transform, dem.shape, dem.crs
+            transform, shape, crs = dem.window_transform(area), (int(area.height), int(area.width)), dem.crs
+            meta.update(width=shape[1], height=shape[0], transform=transform)
             cells = water_cells(REM_CORRIDOR_M).to_crs(crs)
             river_shapes = [(geometry, rivers.index(river) + 1) for river, geometry in zip(cells["river"], cells.geometry)
                             if river in rivers]
@@ -299,7 +312,7 @@ def build(force: bool = False) -> pathlib.Path:
                 for start in range(0, shape[0], BUILD_BAND_ROWS):
                     count = min(BUILD_BAND_ROWS, shape[0] - start)
                     window = rasterio.windows.Window(0, start, shape[1], count)
-                    heights = dem.read(1, window=window, masked=True).astype("float32").filled(np.nan)
+                    heights = dem.read(1, window=_in_dem(window, area), masked=True).astype("float32").filled(np.nan)
                     # The river cells of this band only (2026-12-03, memory: was a whole-DEM mask).
                     ids = features.rasterize(river_shapes, out_shape=heights.shape,
                                              transform=rasterio.windows.transform(window, transform),

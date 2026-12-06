@@ -283,6 +283,12 @@ function microtasks() {
   // 2026-12-02: secondary rivers in River, "Floods" label, flood zone legend, map overlays.
   assert(within("water-level-control-layer-secondary-rivers", bodyOf("river")), "secondary rivers in the River category");
   equal(doc.byId("water-level-control-layer-secondary-rivers").checked, true, "secondary rivers on by default");
+  // 2026-12-05: the trees, under the buildings, off by default, with their legend.
+  assert(within("water-level-control-layer-trees", bodyOf("terrain")), "trees in the Buildings category");
+  equal(doc.byId("water-level-control-layer-trees").checked, false, "trees off by default");
+  assert(within("water-level-control-trees-legend", bodyOf("terrain")), "trees legend under the buildings");
+  assert(within("water-level-control-aoi-trees-all", bodyOf("aoi")), "trees' ignore-the-AOI button in the AOI category");
+  equal(doc.byId("water-level-control-aoi-trees-all").checked, false, "trees inside the AOI by default");
   equal(floodBox.parentNode.children[1].textContent, "Floods", "the flood button reads Floods");
   assert(within("water-level-control-zones-legend", bodyOf("zones")), "flood zone legend in Zones");
   ["wl-map-overlay", "wl-poi-legend", "wl-simulation", "wl-time-player-toggle"].forEach(function (id) {

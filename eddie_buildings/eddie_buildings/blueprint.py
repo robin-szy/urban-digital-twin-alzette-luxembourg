@@ -114,6 +114,84 @@ def secondary_rivers_czml():
         return jsonify({"status": "error", "message": str(exc)}), NOT_FOUND
 
 
+def _tree_reach(reach, scope, version):
+    """Checks a trees URL's reach, scope and version: None when they are not the current ones."""
+    # pylint: disable=import-outside-toplevel
+    from eddie_buildings import trees
+
+    if not trees.available() or scope not in trees.SCOPES:
+        return None
+    current_reach, current_version = trees.current(scope)
+    if str(current_reach) != reach or current_version != version:
+        return None
+    return current_reach
+
+
+@blueprint.route(
+    "/trees.json",
+    methods=["GET"],
+)
+def trees_current():
+    """
+    The trees of the current reach: availability, readiness and the URL of their 3D Tiles tileset
+    (ACT LiDAR 2024 trees). ?scope=aoi (default: the AOI) or all (the rectangle around it, "ignore
+    the AOI"); see eddie_buildings.trees. 404 when the data file is missing.
+    """
+    # pylint: disable=import-outside-toplevel
+    from eddie_buildings import trees
+
+    if not trees.available():
+        return jsonify({"status": "no_data", "available": False,
+                        "message": f"Trees not found: {trees.TREES_GPKG} (see data/README.md)"}), NOT_FOUND
+    scope = request.args.get("scope", "aoi")
+    if scope not in trees.SCOPES:
+        return jsonify({"status": "error", "message": f"scope must be one of {', '.join(trees.SCOPES)}"}), BAD_REQUEST
+    reach, version = trees.current(scope)
+    prepared = trees.is_prepared(reach, scope)
+    if not prepared:
+        trees.prepare(reach, scope)
+    return jsonify({"status": "success", "available": True, "reach_id": reach, "scope": scope, "ready": prepared,
+                    "area_km2": round(trees.area(reach, scope).area / 1e6, 1),
+                    "url": url_for("eddie_buildings.trees_tileset", reach=str(reach), scope=scope, version=version,
+                                   _external=True)})
+
+
+@blueprint.route(
+    "/trees/<reach>/<scope>/<version>/tileset.json",
+    methods=["GET"],
+)
+def trees_tileset(reach, scope, version):
+    """3D Tiles tileset of the trees of a reach (see eddie_buildings.trees); waits for the first build."""
+    # pylint: disable=import-outside-toplevel
+    from eddie_buildings import trees
+
+    key = _tree_reach(reach, scope, version)
+    if key is None:
+        return jsonify({"status": "error", "message": "Unknown or outdated trees tileset"}), NOT_FOUND
+    if not trees.prepare(key, scope, wait=True):
+        return jsonify({"status": "error", "message": "The trees could not be prepared"}), NOT_FOUND
+    response = jsonify(trees.tileset(key, scope))
+    response.headers["Cache-Control"] = "public, max-age=86400"  # the version in the URL changes with the data
+    return response
+
+
+@blueprint.route(
+    "/trees/<reach>/<scope>/<version>/<int:level>/<int:col>/<int:row>.glb",
+    methods=["GET"],
+)
+def trees_tile(reach, scope, version, level, col, row):
+    """One tile (glTF binary, GPU-instanced trees) of a reach's trees tileset."""
+    # pylint: disable=import-outside-toplevel
+    from eddie_buildings import trees
+
+    key = _tree_reach(reach, scope, version)
+    if key is None or level not in (0, 1, 2) or not trees.prepare(key, scope, wait=True):
+        return jsonify({"status": "error", "message": "Unknown or outdated trees tile"}), NOT_FOUND
+    response = Response(trees.tile(key, scope, version, level, col, row), mimetype="model/gltf-binary")
+    response.headers["Cache-Control"] = "public, max-age=86400"
+    return response
+
+
 @blueprint.route(
     "/flood-report/<scenario>.<extension>",
     methods=["GET"],

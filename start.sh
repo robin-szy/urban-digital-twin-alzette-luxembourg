@@ -30,6 +30,8 @@ RAW_DIR="$DATA_DIR/raw"
 TERRAIN_DIR="$EDDIE_DIR/data/terrain"
 MASTER_DEM="$TERRAIN_DIR/dem_merged.tif"
 LIDAR_DIR="$TERRAIN_DIR/lidar_egm2008"
+# The 3D terrain tiles: a Docker volume (docker-compose.override.yml mounts it into the backend).
+TERRAIN_TILES_VOLUME=lidar_terrain
 REM_DIR="$EDDIE_DIR/data/rem"
 STATIC_GEO="$EDDIE_DIR/src/static/geo"
 STAGED_LIST="$STATIC_GEO/.staged-by-start"
@@ -42,6 +44,11 @@ STATIC_INPUTS="$RAW_DIR/static_geo"
 # la gestion de l'eau, data.public.lu "Cours d'eau" (CC0). Downloaded when missing; never overwritten.
 SECONDARY_RIVERS="$RAW_DIR/Rivers/cours-deau.gpkg"
 SECONDARY_RIVERS_URL="https://data.public.lu/fr/datasets/r/f657b6ab-1a82-460d-9162-3737673f8ce6"
+# Trees (optional, display only): ACT "LiDAR 2024 - Arbres" (CC0), the tree points detected in the
+# LiDAR 2024 survey the DEM comes from. A 3.9 GB zip holding one 10 GB GeoPackage; downloaded and
+# unpacked when missing (never overwritten), unless TWIN_DOWNLOAD_TREES=0 in .env.
+TREES_GPKG="$RAW_DIR/Trees/ACT2024_LiDAR_Trees_points.gpkg"
+TREES_URL="https://download.data.public.lu/resources/lidar-2024-arbres/20261001-130836/act2024-lidar-trees-points.zip"
 
 # .env keys that must be set and non-empty. The two passwords are generated when empty (check_env).
 # (The New Zealand data-service keys STATSNZ_API_KEY, LINZ_API_KEY and MFE_API_KEY of the EDDIE
@@ -401,6 +408,52 @@ fetch_secondary_rivers() {
   fi
 }
 
+fetch_trees() {
+  # The trees layer's data, downloaded into data/raw/Trees/ when missing (an existing file is never
+  # replaced); the zip is removed once unpacked. Without it the layer is unavailable.
+  [[ -s "$TREES_GPKG" ]] && { info "Trees: data/raw/Trees/$(basename "$TREES_GPKG") present"; return 0; }
+  if [[ "$(env_value TWIN_DOWNLOAD_TREES)" == "0" ]]; then
+    info "Trees: not downloaded (TWIN_DOWNLOAD_TREES=0 in .env); the trees layer stays unavailable"
+    return 0
+  fi
+  local dir zip
+  dir=$(dirname "$TREES_GPKG")
+  zip="$dir/act2024-lidar-trees-points.zip"
+  info "Downloading the trees (data.public.lu, LiDAR 2024 - Arbres, 3.9 GB, a few minutes) into data/raw/Trees/"
+  mkdir -p "$dir"
+  if [[ ! -s "$zip" ]]; then
+    # -C -: an interrupted download resumes from the .part file.
+    if ! command -v curl > /dev/null || ! curl -fL --retry 3 -C - -o "$(host_path "$zip.part")" "$TREES_URL"; then
+      warn "The trees could not be downloaded; the trees layer stays unavailable. Download" \
+        "$TREES_URL and unzip it into $(shown_path "$dir") by hand (see data/README.md), or set" \
+        "TWIN_DOWNLOAD_TREES=0 in .env to stop trying."
+      return 0
+    fi
+    mv -f "$zip.part" "$zip"
+  fi
+  info "Unpacking the trees (10 GB)"
+  local partial="$TREES_GPKG.part" status=0
+  if command -v unzip > /dev/null; then
+    unzip -p "$zip" "$(basename "$TREES_GPKG")" > "$partial" || status=$?
+  else
+    # unzip is not on every computer: Python in the backend image instead.
+    docker image inspect "$BACKEND_IMAGE" > /dev/null 2>&1 || compose build backend || status=$?
+    (( status != 0 )) || docker run --rm --entrypoint /venv/bin/python -v "$(host_path "$dir"):/trees" "$BACKEND_IMAGE" -c "
+import shutil, zipfile
+with zipfile.ZipFile('/trees/$(basename "$zip")') as archive, archive.open('$(basename "$TREES_GPKG")') as source, \
+        open('/trees/$(basename "$partial")', 'wb') as target:
+    shutil.copyfileobj(source, target, 16 << 20)
+" || status=$?
+  fi
+  if (( status == 0 )) && [[ -s "$partial" ]] && mv -f "$partial" "$TREES_GPKG"; then
+    rm -f "$zip"
+    info "Trees unpacked ($(( $(wc -c < "$TREES_GPKG") / 1024 / 1024 )) MB)"
+  else
+    rm -f "$partial"
+    warn "The trees could not be unpacked from $(shown_path "$zip"); the trees layer stays unavailable."
+  fi
+}
+
 # ---------------------------------------------------------------------------------------------------
 # Generation: everything derived from data/raw, each step skipped while its output is up to date
 # ---------------------------------------------------------------------------------------------------
@@ -408,6 +461,12 @@ fetch_secondary_rivers() {
 FORCE=0
 
 newer() { [[ -e "$1" && ( ! -e "$2" || "$1" -nt "$2" ) ]]; }
+
+terrain_tiles_installed() {
+  # The tiles volume holds an installed tileset (scripts/build_lidar_terrain.sh checks which DEM it is of).
+  docker volume inspect "$TERRAIN_TILES_VOLUME" > /dev/null 2>&1 &&
+    docker run --rm -v "$TERRAIN_TILES_VOLUME:/v:ro" tumgis/ctb-quantized-mesh test -f /v/terrain/layer.json > /dev/null 2>&1
+}
 
 stage_model_inputs() {
   # The models' inputs read from src/static/geo (eddie_base_data, eddie_flood_costs): the river
@@ -458,9 +517,17 @@ build_rem() {
   local force_arg=False
   [[ $FORCE == 1 ]] && force_arg=True
   # GDAL_CACHEMAX: GDAL caches up to 5 % of the RAM by default, which doubled the peak (2026-12-03).
-  compose run --rm --no-deps -e GDAL_CACHEMAX=128 --entrypoint /venv/bin/python backend \
-    -c "from eddie_water_level import rem; print('    REM:', rem.build(force=$force_arg))" 2>&1 | grep -v " INFO " || true
-  [[ -f "$REM_DIR/rem.json" ]] || fail "The Relative Elevation Model was not built (see the output above)."
+  {
+    local status=0
+    compose run --rm --no-deps -e GDAL_CACHEMAX=128 --entrypoint /venv/bin/python backend \
+      -c "from eddie_water_level import rem; print('    REM:', rem.build(force=$force_arg))" 2>&1 || status=$?
+    (( status == 0 )) || echo "    The REM build ended with exit $status. $(exit_hint "$status")"
+  } | grep -v " INFO " || true
+  # Not fatal (2026-12-05): the twin and its 3D terrain run without the REM; only the REM view and the
+  # REM-based water surface are unavailable. (Over the national 0.5 m DEM the build was killed for lack
+  # of memory until flood_grid.dem_grid was limited to the river area: now about 2 min and 1.3 GB.)
+  [[ -f "$REM_DIR/rem.json" ]] || warn "The Relative Elevation Model was not built (output above; exit 137 means" \
+    "out of memory): the twin starts without the REM view and REM-based water surface."
 }
 
 generate() {
@@ -477,8 +544,8 @@ generate() {
     info "The master DEM looks incomplete (left by an interrupted run): rebuilding it"
     need_dem=1
   fi
-  { [[ $need_dem == 1 || ! -f "$LIDAR_DIR/terrain/layer.json" || ! -f "$LIDAR_DIR/build.stamp" ]] ||
-    newer "$MASTER_DEM" "$LIDAR_DIR/build.stamp"; } && need_tiles=1
+  { [[ $need_dem == 1 || ! -f "$LIDAR_DIR/build.stamp" ]] || newer "$MASTER_DEM" "$LIDAR_DIR/build.stamp" ||
+    ! terrain_tiles_installed; } && need_tiles=1
   { [[ $FORCE == 1 || $need_dem == 1 ]] || newer "$MASTER_DEM" "$REM_DIR/rem.json"; } && need_rem=1
 
   if [[ $need_dem == 0 && $need_tiles == 0 && $need_rem == 0 ]]; then
@@ -495,9 +562,12 @@ generate() {
     info "Master DEM up to date"
   fi
   if [[ $need_tiles == 1 ]]; then
-    info "3D terrain tiles: dem_merged.tif -> data/terrain/lidar_egm2008/ (hours for the national 0.5 m DEM; an interrupted build resumes)"
-    local status=0
-    BACKEND_IMAGE="$BACKEND_IMAGE" bash "$EDDIE_DIR/scripts/build_lidar_terrain.sh" --force || status=$?
+    info "3D terrain tiles: dem_merged.tif -> Docker volume $TERRAIN_TILES_VOLUME (hours for the national 0.5 m DEM; an interrupted build resumes)"
+    local status=0 force_args=()
+    # Without --force the script keeps (and resumes) the stages already done for this DEM.
+    [[ $FORCE == 1 ]] && force_args=(--force)
+    BACKEND_IMAGE="$BACKEND_IMAGE" TERRAIN_TILES_VOLUME="$TERRAIN_TILES_VOLUME" \
+      bash "$EDDIE_DIR/scripts/build_lidar_terrain.sh" "${force_args[@]}" || status=$?
     [[ $status == 0 ]] || fail "The 3D terrain tiles could not be built (scripts/build_lidar_terrain.sh, exit $status)." \
       "$(exit_hint "$status")" "Fix the cause, then run $SELF again."
   else
@@ -596,6 +666,7 @@ start() {
   check_data
   fetch_secondary_rivers
   setup_compose
+  fetch_trees
   if [[ $generate_step == 1 ]]; then
     generate
   else
@@ -603,6 +674,9 @@ start() {
   fi
 
   step "Building and starting the services (docker compose up -d --build)"
+  # External volume of the backend: created empty when the terrain was never built (flat map then).
+  docker volume create "$TERRAIN_TILES_VOLUME" > /dev/null
+  terrain_tiles_installed || warn "No 3D terrain tiles yet (Docker volume $TERRAIN_TILES_VOLUME): the 3D map shows a flat surface. Run $SELF without --no-generate to build them."
   compose up -d --build --remove-orphans || fail "docker compose up failed (output above)."
   wait_healthy
 
@@ -641,7 +715,8 @@ reset() {
     esac
     shift
   done
-  local targets=("EDDIE/eddie_antarctica/data/terrain/  (master DEM, 3D terrain tiles)"
+  local targets=("EDDIE/eddie_antarctica/data/terrain/  (master DEM, geoid grid)"
+                 "the Docker volumes $TERRAIN_TILES_VOLUME (3D terrain tiles) and lidar_terrain_work"
                  "EDDIE/eddie_antarctica/data/rem/      (Relative Elevation Model)"
                  "model inputs staged into EDDIE/eddie_antarctica/src/static/geo/ (listed in .staged-by-start)")
   [[ $volumes == 1 ]] && targets+=("the Docker volumes of project '$PROJECT' (database, GeoServer, stored data)")
@@ -659,6 +734,8 @@ reset() {
   else
     compose down --remove-orphans
   fi
+  # The 3D terrain tiles and the terrain build's work volume (several minutes: millions of files).
+  docker volume rm -f "$TERRAIN_TILES_VOLUME" lidar_terrain_work > /dev/null 2>&1 || true
   rm -rf "$TERRAIN_DIR" "$REM_DIR"
   if [[ -f "$STAGED_LIST" ]]; then
     local name

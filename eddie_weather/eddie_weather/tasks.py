@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 import zlib
 from typing import Iterator, Optional
 
@@ -351,17 +352,28 @@ def _has_places() -> bool:
         return bool(db.read_places(conn, "sub_catchment"))
 
 
+# The CAMELS-LUX gauge catchments as docker-compose.override.yml mounts them for the worker: the
+# setup runs from them on the first start (2026-12-05: until the manual POST /weather/run/setup, the
+# weather map and series answered "no places yet").
+CAMELS_CATCHMENTS = os.environ.get("WEATHER_CAMELS_CATCHMENTS", "/app/data/camels_lux/catchments_CAMELS-LUX.shp")
+
+
 @signals.worker_ready.connect
 def catch_up_on_startup(sender, **_kwargs) -> None:
-    """A restarted worker first fills the gap it left: archive, stations, forecast, then flow."""
+    """A restarted worker first fills the gap it left: archive, stations, forecast, then flow.
+    Without places, it first sets them up from CAMELS_CATCHMENTS when that file is there."""
+    chain = catch_up.si() | update_stations.si("auto") | rebuild_best.si() | update_forecast.si() | update_flow.si()
     try:
         if not _has_places():
-            log.info("eddie_weather: no places yet, nothing to catch up")
-            return
+            if not os.path.isfile(CAMELS_CATCHMENTS):
+                log.info("eddie_weather: no places yet and no %s, nothing to catch up", CAMELS_CATCHMENTS)
+                return
+            log.info("eddie_weather: no places yet: setting them up from %s", CAMELS_CATCHMENTS)
+            chain = setup_places.si(CAMELS_CATCHMENTS, "gauge_id") | chain
     except Exception as error:  # pylint: disable=broad-except
         log.warning("eddie_weather: startup check failed: %s", error)
         return
-    (catch_up.si() | update_stations.si("auto") | rebuild_best.si() | update_forecast.si() | update_flow.si()).apply_async()
+    chain.apply_async()
     publish_layers.delay()  # on its own: a GeoServer not up yet must not stop the chain
     update_climate.apply_async(countdown=120)  # 2026-12-03: once, after the catch-up has its calls
 

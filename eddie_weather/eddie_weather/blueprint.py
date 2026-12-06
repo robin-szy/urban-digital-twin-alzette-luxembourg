@@ -559,6 +559,8 @@ def map_cells():
             report = pipeline.rain_cells(conn, pipeline.load_places(conn), start, end, latest,
                                          area=_area_cells(conn, area))
             conn.commit()
+    except LookupError as error:  # no places yet (the setup has not run): no data, not a server error
+        return jsonify({"status": "no_data", "message": str(error)}), NOT_FOUND
     except ValueError as error:
         return _error(str(error))
     report["area"] = {k: area[k] for k in ("mode", "label", "key", "area_km2", "note")}

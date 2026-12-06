@@ -1029,6 +1029,43 @@ def _ensure_water_interpolation_table(conn):
     )
 
 
+RIVER_PATH_TABLE = "alzette_path_35_50"
+RIVER_MARKERS_TABLE = "base_river_km_primary"
+
+
+def _ensure_river_path_table(conn) -> bool:
+    """
+    Create RIVER_PATH_TABLE (begin, "end", geometry: the Alzette line from RIVER_BEGIN_KM to RIVER_END_KM,
+    EPSG:2169), which the interpolation places its points on, from the kilometrage markers that
+    eddie_base_data loads (RIVER_MARKERS_TABLE). Nothing created it before (2026-12-05): the task failed
+    with 'relation "alzette_path_35_50" does not exist'. False when the markers are not loaded yet.
+    """
+    if conn.execute(text("SELECT to_regclass(:name)"), {"name": RIVER_PATH_TABLE}).scalar() is not None:
+        return True
+    if conn.execute(text("SELECT to_regclass(:name)"), {"name": RIVER_MARKERS_TABLE}).scalar() is None:
+        return False
+    conn.execute(
+        text(
+            f"""
+            CREATE TABLE {RIVER_PATH_TABLE} AS
+            SELECT
+                MIN(kilo_km) AS begin,
+                MAX(kilo_km) AS "end",
+                ST_MakeLine(geometry ORDER BY kilo_km)::geometry(LineString,2169) AS geometry
+            FROM {RIVER_MARKERS_TABLE}
+            WHERE toponyme = :river
+              AND kilo_km BETWEEN :begin_km AND :end_km
+            HAVING COUNT(*) >= 2
+            """
+        ),
+        {"river": "Alzette", "begin_km": RIVER_BEGIN_KM - 1e-3, "end_km": RIVER_END_KM + 1e-3},
+    )
+    created = conn.execute(text(f"SELECT COUNT(*) FROM {RIVER_PATH_TABLE}")).scalar_one() > 0
+    if not created:
+        conn.execute(text(f"DROP TABLE {RIVER_PATH_TABLE}"))
+    return created
+
+
 def _create_water_interpolation_view(conn):
     """Create GeoServer TIME-friendly interpolation view."""
 
@@ -1121,6 +1158,16 @@ def derive_water_level_interpolation(
     with engine.connect() as conn:
 
         _ensure_water_interpolation_table(conn)
+
+        if not _ensure_river_path_table(conn):
+            conn.commit()
+            return {
+                "status": "no_data",
+                "message": (
+                    f"The river line {RIVER_PATH_TABLE} cannot be built yet: the kilometrage "
+                    f"markers ({RIVER_MARKERS_TABLE}) are not loaded (eddie_base_data)."
+                ),
+            }
 
         # ----------------------------------------------------
         # Check that both gauges have common timestamps

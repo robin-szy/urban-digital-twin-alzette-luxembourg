@@ -36,8 +36,8 @@ Flow direction
 Gauge stages are rounded to WATER_LEVEL_STEP_CM. Each rounded level is computed once and kept
 (LEVEL_CACHE_SIZE levels), so the map switches between precomputed levels.
 
-The grid covers the DEM only (TERRAIN_DEM): outside it there is no terrain to compare the
-water with, and the map terrain is flat there.
+The grid covers the river area (GRID_MARGIN_M around the river lines) within the DEM (TERRAIN_DEM):
+outside the DEM there is no terrain to compare the water with, and the map terrain is flat there.
 """
 
 import base64
@@ -82,6 +82,12 @@ from eddie_water_level.water_surface import (
 
 # Cell size in metres of the grid the water is computed on (the DEM is 0.5 m).
 WATER_GRID_M = float(os.environ.get("WATER_GRID_M", "1"))
+
+# The grid covers the river lines (the Alzette reach and its tributaries) widened by this many metres,
+# not the whole DEM (2026-12-05: over the national 0.5 m DEM a whole-DEM grid at 1 m needed 37 GB).
+# It must hold every corridor drawn on it: water_surface.SCENARIO_REACH_M (1000 m) of the flood
+# extents, rem.REM_CORRIDOR_M (700 m), DEFAULT_CORRIDOR_M (300 m), plus a margin.
+GRID_MARGIN_M = float(os.environ.get("WATER_GRID_MARGIN_M", "1100"))
 
 # Cell size in metres of the mesh drawn in Terria (a multiple of WATER_GRID_M).
 WATER_MESH_M = float(os.environ.get("WATER_MESH_M", "2"))
@@ -135,38 +141,60 @@ _LOCK = threading.Lock()
 # STATIC GRIDS
 # ============================================================
 
+def _area_window(dem, factor: int) -> rasterio.windows.Window:
+    """
+    The window of the DEM (in DEM pixels, a whole number of grid cells) the computation grid covers:
+    the bounding box of the river lines (_channel_lines) widened by GRID_MARGIN_M, within the DEM.
+    """
+    lines = unary_union([LineString(points) for _, _, _, points in _channel_lines()])
+    area = gpd.GeoSeries([lines.buffer(GRID_MARGIN_M)], crs=2169).to_crs(dem.crs)
+    left, bottom, right, top = area.total_bounds
+    inverse = ~dem.transform
+    col_a, row_a = inverse * (left, top)
+    col_b, row_b = inverse * (right, bottom)
+    col0 = max(int(np.floor(min(col_a, col_b) / factor)) * factor, 0)
+    row0 = max(int(np.floor(min(row_a, row_b) / factor)) * factor, 0)
+    col1 = min(int(np.ceil(max(col_a, col_b) / factor)) * factor, dem.width // factor * factor)
+    row1 = min(int(np.ceil(max(row_a, row_b) / factor)) * factor, dem.height // factor * factor)
+    if col1 <= col0 or row1 <= row0:
+        raise ValueError(f"The river lies outside the terrain DEM {TERRAIN_DEM}.")
+    return rasterio.windows.Window(col0, row0, col1 - col0, row1 - row0)
+
+
 @functools.lru_cache(maxsize=1)
 def dem_grid() -> dict:
     """
-    The DEM on the computation grid.
+    The DEM on the computation grid, over the river area only (_area_window).
 
     Returns
     -------
     dict
         transform, crs, shape, mean (mean DEM height per cell, the ground) and top (highest DEM
-        height per cell, the displayed terrain), float32 with NaN outside the DEM.
+        height per cell, the displayed terrain), float32 with NaN outside the DEM, and window (the
+        DEM pixels the grid covers, for code reading the DEM at its own resolution, e.g. rem.build).
     """
     if not TERRAIN_DEM.is_file():
         raise FileNotFoundError(f"Terrain DEM not found: {TERRAIN_DEM}")
     with rasterio.open(TERRAIN_DEM) as dem:
         factor = max(int(round(WATER_GRID_M / dem.res[0])), 1)
-        rows, cols = dem.height // factor, dem.width // factor
+        area = _area_window(dem, factor)
+        rows, cols = int(area.height) // factor, int(area.width) // factor
         grids = {"mean": np.full((rows, cols), np.nan, dtype="float32"), "top": np.full((rows, cols), np.nan, dtype="float32")}
         # A band of rows at a time, to keep the memory low: about 512 DEM rows (2026-12-03: it was 500
         # grid rows, i.e. 500 x factor DEM rows, several hundred MB with a coarse grid).
         band = max(512 // factor, 1)
         for start in range(0, rows, band):
             count = min(band, rows - start)
-            window = rasterio.windows.Window(0, start * factor, cols * factor, count * factor)
+            window = rasterio.windows.Window(area.col_off, area.row_off + start * factor, cols * factor, count * factor)
             heights = dem.read(1, window=window, masked=True).astype("float32").filled(np.nan)
             blocks = heights.reshape(count, factor, cols, factor)
             valid = np.isfinite(blocks).sum(axis=(1, 3))
             with np.errstate(invalid="ignore"):
                 grids["mean"][start: start + count] = np.where(valid > 0, np.nansum(blocks, axis=(1, 3)) / np.maximum(valid, 1), np.nan)
                 grids["top"][start: start + count] = np.where(valid > 0, np.fmax.reduce(np.fmax.reduce(blocks, axis=3), axis=1), np.nan)
-        transform = dem.transform * Affine.scale(factor, factor)
+        transform = dem.window_transform(area) * Affine.scale(factor, factor)
         crs = dem.crs
-    return {"transform": transform, "crs": crs, "shape": (rows, cols), **grids}
+    return {"transform": transform, "crs": crs, "shape": (rows, cols), "window": area, **grids}
 
 
 def _cell_centres(rows: np.ndarray, cols: np.ndarray) -> np.ndarray:

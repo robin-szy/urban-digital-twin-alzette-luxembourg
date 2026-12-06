@@ -268,6 +268,8 @@ months up to 15 years, then years).
 1. Mount the module (backend, celery_worker, celery_beat) and CAMELS-LUX (celery_worker) in
    `docker-compose.override.yml`, as on branch `lagloire/eddie-weather`; restart them.
 2. `POST /weather/run/setup` with `{"path": "/app/data/camels_lux/catchments_CAMELS-LUX.shp", "id_field": "gauge_id"}`.
+   (Since 2026-12-05 the worker does this itself on start when no places are stored and that file is
+   mounted, `WEATHER_CAMELS_CATCHMENTS`.)
 3. Measure the stations' clock: `docker compose exec celery_worker /venv/bin/python -m eddie_weather.check_timing`.
    If it reports `start`, set `WEATHER_ASTA_LABEL=start` for the worker, restart it, and run
    `POST /weather/run/stations` with `{"mode": "backfill"}` so the stored hours are rewritten.

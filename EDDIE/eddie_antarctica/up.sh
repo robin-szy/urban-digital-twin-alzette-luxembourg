@@ -58,5 +58,9 @@ else
     fi
 fi
 
+# The backend mounts the external volume of the 3D terrain tiles (scripts/build_lidar_terrain.sh);
+# create it empty when the terrain was never built, or `up` fails.
+docker volume create lidar_terrain > /dev/null
+
 echo "[up.sh] docker compose ${files[*]} $*" >&2
 exec docker compose "${files[@]}" "$@"

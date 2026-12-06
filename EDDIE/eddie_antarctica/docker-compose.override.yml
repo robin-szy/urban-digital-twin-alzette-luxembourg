@@ -13,12 +13,17 @@ services:
       - ../../eddie_buildings/eddie_buildings:/venv/lib/python3.11/site-packages/eddie_buildings:ro
       - ../../data/raw/Buildings:/app/data/buildings:ro
       - ./data/terrain:/app/data/terrain:ro
+      # 3D terrain tiles (millions of files): kept in a Docker volume by scripts/build_lidar_terrain.sh,
+      # since copying them into the project folder through Windows' bind mount took most of a day
+      - lidar_terrain:/app/data/terrain_tiles:ro
       # Relative Elevation Model cache (eddie_water_level.rem), built once from the DEM; writable
       - ./data/rem:/app/data/rem
       - ../../data/raw/Flood_hazard:/app/data/flood_hazard:ro
       - ../../data/raw/Communes:/app/data/communes:ro
       # Secondary rivers and streams (AGE "Cours d'eau", downloaded by start.sh); optional
       - ../../data/raw/Rivers:/app/data/rivers:ro
+      # Trees (ACT "LiDAR 2024 - Arbres", downloaded by start.sh); optional, display only
+      - ../../data/raw/Trees:/app/data/trees:ro
       - ../../eddie_base_data/eddie_base_data:/venv/lib/python3.11/site-packages/eddie_base_data:ro
       - ../../eddie_building_population/eddie_building_population:/venv/lib/python3.11/site-packages/eddie_building_population:ro
       - ../../eddie_water_fees/eddie_water_fees:/venv/lib/python3.11/site-packages/eddie_water_fees:ro
@@ -59,11 +64,13 @@ services:
       # OpenStreetMap extract: river channel and place names
       - OSM_GPKG=/app/data/buildings/luxembourg.gpkg
       - SECONDARY_RIVERS_GPKG=/app/data/rivers/cours-deau.gpkg
+      - TREES_GPKG=/app/data/trees/ACT2024_LiDAR_Trees_points.gpkg
       - BUILDINGS_GPKG=/app/data/buildings/ACT2023v2_Buildings3d_Footprints.gpkg
       - TERRAIN_DEM=/app/data/terrain/dem_merged.tif
       # 3D terrain: the LiDAR DEM with ellipsoid heights (NG95 + EGM2008), built once by
-      # scripts/build_lidar_terrain.sh; the geoid grid it used places water and buildings on it
-      - TERRAIN_DATA_DIR=/app/data/terrain/lidar_egm2008/terrain
+      # scripts/build_lidar_terrain.sh (tiles in the lidar_terrain volume, geoid grid in data/terrain);
+      # the geoid grid it used places water and buildings on it
+      - TERRAIN_DATA_DIR=/app/data/terrain_tiles/terrain
       - TERRAIN_GEOID_GRID=/app/data/terrain/lidar_egm2008/geoid_egm2008.tif
       # Water surface: "sections" (tilted sections along the river) or "grid" (the earlier grid surface)
       - WATER_SURFACE_METHOD=${WATER_SURFACE_METHOD:-sections}
@@ -166,3 +173,11 @@ services:
     # the compose network. The publish only ever served host-side debugging.
     # For that, swap this for - "6380:6379" (6379 is taken by the host redis).
     ports: !reset []
+
+volumes:
+  # The 3D terrain tiles, written by scripts/build_lidar_terrain.sh (which creates the volume; start.sh
+  # and up.sh create it empty when missing). External: `docker compose down -v` keeps it, since it
+  # takes hours to rebuild; `start.sh reset` removes it.
+  lidar_terrain:
+    external: true
+    name: lidar_terrain

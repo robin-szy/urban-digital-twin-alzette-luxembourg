@@ -70,6 +70,10 @@ BINDINGS: dict[str, Binding] = {
     "landcover": Binding("watersheds", {"river_band_m": 500.0}),
     "addresses": Binding("watersheds", {"river_band_m": 500.0}),
     "dem_publish": Binding("watersheds", {"river_band_m": 500.0}),
+    # 2026-12-05 (user request): the 3D trees (eddie_buildings.trees, display only) follow the
+    # buildings' area; eddie_buildings.trees adds 1 km around a variant that is not a watershed one,
+    # and offers "all trees around it" (the rectangle around this area plus 1 km).
+    "trees": Binding("watersheds", {"river_band_m": 500.0}),
     # The official HQextreme flood extent around the reach (approved by Devika, 2026-12-02;
     # was the 500 m corridor): damage can only occur where water can reach, and HQ10 and
     # HQ100 lie inside it. A building is assessed when it touches the extent (ST_Intersects

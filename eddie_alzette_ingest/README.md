@@ -50,7 +50,9 @@ image build yet; see `results/first_injection_weather_data/eddie-findings.md`
 for the current install-into-the-running-containers workaround used for testing.
 
 Once installed, trigger manually (no scheduler exists in this stack yet -
-"manually triggered task is enough" for now):
+"manually triggered task is enough" for now). The live rain task of
+`eddie_precip_interpolation` (every 15 min) runs it once itself when `weather_stations` does not
+exist yet (2026-12-05):
 
 ```bash
 docker compose exec celery_worker bash -lc \

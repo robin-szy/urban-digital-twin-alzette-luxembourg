@@ -726,7 +726,10 @@ def build_czml(height_m: float = BUILDING_HEIGHT_M, levels: dict | None = None,
             material = {"solidColor": {"color": _intervals(times, building_status, "rgba", FLOOD_STATUS_RGBA.get)}}
         czml.append({
             **packet,
-            "properties": properties,
+            # No empty values: Cesium's CZML reader fails on a null property value (it reads its
+            # type with null.hasOwnProperty) and then drops the WHOLE layer, so one building with
+            # an empty attribute (e.g. INSPIRE modelmodificationdate) hid every building.
+            "properties": {key: value for key, value in properties.items() if value is not None},
             "polygon": {**packet["polygon"], "material": material},
         })
     return czml

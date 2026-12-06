@@ -534,6 +534,18 @@ def derive_live_precipitation(dry_run=False):
     target_table = "precip_live_test"
 
     with engine.connect() as conn:
+        has_stations = conn.execute(sa.text("SELECT to_regclass(:t)"), {"t": STATIONS_TABLE}).scalar() is not None
+    if not has_stations:
+        # The station positions come from eddie_alzette_ingest, which was only run by hand
+        # (2026-12-05: until then every run failed with 'relation "weather_stations" does not exist').
+        from eddie_alzette_ingest.tasks import fetch_precipitation  # pylint: disable=import-outside-toplevel
+        fetch_precipitation("incremental")
+
+    with engine.connect() as conn:
+        # Created on the first run (2026-12-05: without it every run failed with 'relation
+        # "precip_live_test" does not exist', so the table was never written).
+        db.ensure_interpolated_latest_table(conn, target_table)
+        conn.commit()
         stored = conn.execute(
             sa.text("SELECT MAX(datetime) FROM precip_live_test")
         ).scalar()
