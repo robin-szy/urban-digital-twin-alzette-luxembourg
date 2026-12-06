@@ -50,11 +50,12 @@ def test_wetter_than_usual_against_the_same_time_of_year(conn):
     _daily(conn, places, "2026-11-25", "2026-12-01", 326.5)  # ERA5-Land lags: nothing after 1 Dec
     soil = ground.soil_state(conn, weights, dt.date(2026, 12, 6))
     assert soil["status"] == "ok" and soil["as_of"] == "2026-12-01" and soil["reference_years"] == 30
-    assert soil["percentile"] == 90 and soil["class"] == "much wetter than usual"
+    assert soil["percentile"] == 90 and soil["class"] == "much wetter than usual" and soil["extreme"] is None
     dry = ground.soil_state(conn, weights, dt.date(2026, 12, 1))
     assert dry["percentile"] == 90
     _daily(conn, places, "2026-12-02", "2026-12-02", 290.0)
-    assert ground.soil_state(conn, weights, dt.date(2026, 12, 2))["class"] == "much drier than usual"
+    lowest = ground.soil_state(conn, weights, dt.date(2026, 12, 2))
+    assert lowest["class"] == "much drier than usual" and lowest["extreme"] == "driest"
 
 
 def test_until_the_history_is_back_the_line_says_so(conn):
@@ -116,3 +117,14 @@ def test_the_area_weights_follow_the_aoi(conn):
                    {"kind": "place", "part_id": "alzette-sub-3", "place_id": "alzette-sub-3", "share": 0.05,
                     "area_km2": 4.0, "geojson": {"type": "Point", "coordinates": [6, 49]}}])
     assert ground.area_weights(conn, {"mode": "aoi", "key": "k"}) == {"alzette-sub-2": 6.0, "alzette-sub-3": 4.0}
+
+
+def test_the_line_says_more_or_less_than_any_stored_year_at_the_extremes():
+    soil = {"status": "ok", "class": "much wetter than usual", "mm": 390.0, "percentile": 100, "extreme": "wettest",
+            "reference": "1991-2020", "reference_years": 11, "as_of": "2021-07-14", "as_of_day_shown": True}
+    line = ground.describe(soil, {"status": "estimate", "mm": 0.0, "source": "x"}, {"status": "no_data"})
+    assert "(soil water 390 mm, more than in any of the 11 stored years of 1991-2020 at this time of year)." in line
+    assert "percentile" not in line
+    dry = ground.describe(dict(soil, extreme="driest", percentile=0, reference_years=30, as_of_day_shown=False),
+                          {"status": "no_data"}, {"status": "no_data"})
+    assert "less than in any year of 1991-2020 at this time of year, as of 2021-07-14)." in dry

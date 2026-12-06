@@ -91,8 +91,12 @@ def soil_state(conn, weights: Mapping[str, float], day: dt.date) -> dict:
     answer["reference_years"] = years
     if years < MIN_REFERENCE_YEARS:
         return dict(answer, status="not_enough_history")
-    percentile = float((window.to_numpy() < value).mean() * 100.0)
-    return dict(answer, status="ok", percentile=round(percentile), **{"class": soil_class(percentile)})
+    values = window.to_numpy()
+    percentile = float((values < value).mean() * 100.0)
+    # Lagloire 2026-12-06: say "wetter / drier than any stored year" at the extremes, not "100th percentile".
+    extreme = "wettest" if value > values.max() else "driest" if value < values.min() else None
+    return dict(answer, status="ok", percentile=round(percentile), extreme=extreme,
+                **{"class": soil_class(percentile)})
 
 
 def _main_gauge(weights: Mapping[str, float]) -> alzette.Gauge:
@@ -142,8 +146,16 @@ def describe(soil: dict, snow: dict, air: dict) -> str:
         when = "" if soil.get("as_of_day_shown") else f", as of {soil['as_of']}"
         years = soil.get("reference_years", 0)
         reference = soil["reference"] if years >= 30 else f"the {years} years of {soil['reference']} stored so far"
+        extreme = soil.get("extreme")
+        if extreme:
+            more = "more" if extreme == "wettest" else "less"
+            stored = (f"any year of {soil['reference']}" if years >= 30
+                      else f"any of the {years} stored years of {soil['reference']}")
+            compared = f"{more} than in {stored} at this time of year"
+        else:
+            compared = f"{_ordinal(soil['percentile'])} percentile of {reference}"
         parts.append(f"Ground: {soil['class']} for the time of year (soil water {soil['mm']:.0f} mm, "
-                     f"{_ordinal(soil['percentile'])} percentile of {reference}{when}).")
+                     f"{compared}{when}).")
     elif soil.get("status") == "not_enough_history":
         parts.append(f"Ground: soil water {soil['mm']:.0f} mm (as of {soil['as_of']}); compared with the usual once "
                      f"more reference years are stored ({soil.get('reference_years', 0)} of 30 so far).")
