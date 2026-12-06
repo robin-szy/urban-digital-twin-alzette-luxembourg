@@ -71,8 +71,8 @@ fi
 # Falling rain over the 3D map (eddie_weather): its own script, after the water-level control.
 if ! grep -q 'src="/weather-rain3d.js' wwwroot/index.html
 then
-  sed -i 's#</body>#<script src="/weather-rain3d.js?v=10"></script></body>#' wwwroot/index.html
+  sed -i 's#</body>#<script src="/weather-rain3d.js?v=11"></script></body>#' wwwroot/index.html
 fi
-sed -i 's#src="/weather-rain3d.js?v=[^"]*"#src="/weather-rain3d.js?v=10"#g' wwwroot/index.html
+sed -i 's#src="/weather-rain3d.js?v=[^"]*"#src="/weather-rain3d.js?v=11"#g' wwwroot/index.html
 # Run original terria startup command
 node ./node_modules/terriajs-server/lib/app.js --config-file serverconfig.json

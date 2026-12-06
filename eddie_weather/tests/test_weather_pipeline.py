@@ -280,3 +280,54 @@ def test_a_dropped_connection_is_retried(monkeypatch):
     frames = sources.archive_hourly([(49.6, 6.1)], dt.date(2024, 7, 1), dt.date(2024, 7, 2), variables=("rain",),
                                     fetch=once_dropped, today=TODAY)
     assert len(frames["rain"]) == 48 and pauses == [5.0]
+
+
+def test_the_river_runs_with_snow_and_keeps_the_snow_and_the_soil_store(conn, places):
+    # 2026-12-06: a model tuned with the snow (CemaNeige) also stores its snow pack and soil store.
+    pipeline.fetch_archive(conn, places, dt.date(2026, 9, 1), dt.date(2026, 11, 15), fetch=FakeOpenMeteo(), today=TODAY)
+    params = {"x1": 350.0, "x2": -0.5, "x3": 90.0, "x4": 1.7, "ctg": 0.25, "kf": 3.74, "melt_threshold_mm": 20.0}
+    db.save_model(conn, 2, params, {"model": "CemaNeigeGR4J"})
+    db.save_state(conn, 2, {"gr4j": hydro.GR4JState.initial((350.0, -0.5, 90.0, 1.7)).to_dict(),
+                            "snow": {"pack": 15.0, "thermal": -2.0}}, dt.date(2026, 9, 1))
+    report = pipeline.update_flow(conn, places, [2], today=TODAY)[2]
+    assert report["final_days"] > 60
+    catchment_id = alzette.BY_ID[2].catchment_id
+    snow = db.read_values(conn, [catchment_id], "snow_pack", "day")
+    soil = db.read_values(conn, [catchment_id], "model_soil", "day")
+    assert len(snow) == len(soil) > 60 and (snow["value"] >= 0).all()
+    assert snow["value"].iloc[0] <= 15.0, "the saved pack carried over (and melted in a mild September)"
+    assert soil["value"].between(0, 1).all()
+    saved = db.read_models(conn)[2]["state"]
+    assert set(saved) == {"gr4j", "snow"} and saved["snow"]["thermal"] <= 0
+
+
+def test_the_calibration_waits_for_its_years_and_finds_the_camels_file(conn, places, tmp_path):
+    gauge = alzette.BY_ID[3]
+    gaps = pipeline.calibration_gaps(conn, places, gauge)
+    assert gaps[0] == "2002" and gaps[-1] == "2021" and len(gaps) == 20
+    folder = tmp_path / "timeseries" / "daily"
+    folder.mkdir(parents=True)
+    (folder / "CAMELS_LUX_hydromet_timeseries__daily_ID_03.csv").write_text("Date,Q\n2004-11-01,1.2\n")
+    assert pipeline.camels_flow_file(str(tmp_path), 3).endswith("ID_03.csv")
+    with pytest.raises(FileNotFoundError):
+        pipeline.camels_flow_file(str(tmp_path), 4)
+
+
+def test_calibration_with_snow_checks_the_soil_store(conn, places, monkeypatch):
+    monkeypatch.setattr(alzette, "WARMUP", ("2024-01-01", "2024-03-31"))
+    monkeypatch.setattr(alzette, "CALIBRATION", ("2024-04-01", "2024-08-31"))
+    monkeypatch.setattr(alzette, "VALIDATION", ("2024-09-01", "2024-10-31"))
+    pipeline.fetch_archive(conn, places, dt.date(2023, 12, 31), dt.date(2024, 11, 1), fetch=FakeOpenMeteo(), today=TODAY)
+    gauge = alzette.BY_ID[3]
+    inputs = pipeline.model_inputs(conn, places, gauge, pd.Timestamp("2023-12-31 23:00", tz="UTC"),
+                                   pd.Timestamp("2024-10-31 23:00", tz="UTC"), soil=True)
+    days = pd.date_range("2024-01-01", "2024-10-31", freq="D")
+    inputs = inputs.reindex(days)
+    assert "soil_moisture" in inputs
+    flow_mm = hydro.gr4j((300.0, -0.5, 70.0, 1.5), inputs["rain"].to_numpy(), inputs["pet"].to_numpy()).flow
+    observed = pd.Series(hydro.mm_per_day_to_m3s(flow_mm, gauge.area_km2), index=days)
+    result = pipeline.calibrate_gauge(conn, places, 3, observed, iterations=200)
+    assert result["model"] == "CemaNeigeGR4J" and {"ctg", "kf", "melt_threshold_mm"} <= set(result["params"])
+    assert result["calibration"]["kge"] > 0.9
+    check = result["soil_check"]
+    assert check["days"] > 0 and (check["correlation"] is None or -1 <= check["correlation"] <= 1)

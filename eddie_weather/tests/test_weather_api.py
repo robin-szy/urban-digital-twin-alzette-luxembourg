@@ -395,3 +395,43 @@ def test_a_replay_of_the_coming_days_is_the_forecast(monkeypatch):
     rain = weather_blueprint.prepare_rain_period(days)
     assert rain["forecast_days"] == days and rain["model_days"] == days and rain["station_days"] == []
     assert pd.Timestamp(rain["forecast_until"]) > today + pd.Timedelta(days=5)
+
+
+def test_the_ground_line_for_the_area_shown(client, monkeypatch):
+    # 2026-12-06: one line under the rain - soil against the usual, snow, air.
+    from eddie_weather import blueprint as weather_blueprint, tasks  # pylint: disable=import-outside-toplevel
+
+    def missing():
+        raise ImportError("No module named 'eddie_aoi'")
+    monkeypatch.setattr(tasks, "_aoi_area_lonlat", missing)
+    weather_blueprint._AREA_CACHE.clear()
+    answer = client.get("/weather/ground.json?day=2026-11-10").get_json()
+    assert answer["day"] == "2026-11-10" and answer["area"] == "whole basin"
+    assert set(answer) >= {"soil", "snow", "air", "text"} and answer["text"].startswith("Ground:")
+    assert client.get("/weather/ground.json?day=10/11/2026").status_code == 400
+
+
+def test_the_river_model_is_tuned_once_the_history_is_back(monkeypatch, tmp_path):
+    # 2026-12-06: calibrate_all waits for the years it needs, then starts one tuning per gauge.
+    import contextlib  # pylint: disable=import-outside-toplevel
+    from eddie_weather import tasks  # pylint: disable=import-outside-toplevel
+
+    @contextlib.contextmanager
+    def fake_lock(_name):
+        with ENGINE.begin() as conn:
+            yield conn
+    monkeypatch.setattr(tasks, "_locked", fake_lock)
+    monkeypatch.setattr(pipeline, "calibration_gaps", lambda conn, places, gauge: [] if gauge.camels_id == 3 else ["2011", "2012"])
+    folder = tmp_path / "timeseries" / "daily"
+    folder.mkdir(parents=True)
+    (folder / "CAMELS_LUX_hydromet_timeseries__daily_ID_03.csv").write_text("Date,Q\n")
+    monkeypatch.setattr(tasks, "CAMELS_FLOW_DIR", str(tmp_path))
+    started = []
+    monkeypatch.setattr(tasks.calibrate, "delay", lambda gid, path, iterations: started.append((gid, path)) or
+                        types.SimpleNamespace(id="t1"))
+    report = tasks.calibrate_all()
+    assert started == [(3, str(folder / "CAMELS_LUX_hydromet_timeseries__daily_ID_03.csv"))]
+    assert report["gauges"]["Luxembourg-Pfaffenthal"].startswith("tuning started")
+    assert report["gauges"]["Livange"] == "waiting for the rain and temperature of 2011, 2012"
+    schedule = [e for e in tasks.app.conf.beat_schedule.values() if e["task"] == "eddie_weather.tasks.calibrate_all"]
+    assert len(schedule) == 1

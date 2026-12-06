@@ -10,6 +10,7 @@ GET  /weather/status                 what is stored, the backfill log, the model
 POST /weather/map/day                draw the map of measured rain of a day ({"date": "YYYY-MM-DD"}, Luxembourg day)
 GET  /weather/rain-area.json         where the rain is shown: the current area of interest (Robin's AOI)
 GET  /weather/climate.json           the climate around 2050: change of rain, temperature, heavy days per season
+GET  /weather/ground.json            the ground in one line: soil wetter/drier than usual, snow, air (?day=)
 GET  /weather/map/cells.json?start=&end=  that map as numbers (1 km cells, wet cells' mm per hour), or ?latest=3
 GET  /weather/terria/rain/<date>.json a Terria init file showing that day's rain (the map and the sub-catchments)
 GET  /weather/wms/<date>/capabilities.xml  GeoServer's capabilities of the weather layers, time narrowed to that day
@@ -628,6 +629,29 @@ def prepare_rain_period(days) -> dict:
             "forecast_until": until.isoformat() if until is not None else None}
 
 
+@blueprint.route("/weather/ground.json", methods=["GET"])
+def ground_route():
+    """The ground in one line for the area the rain is shown for (2026-12-06, eddie_weather.ground):
+    soil wetter or drier than usual for the time of year, snow, air temperature. ``day`` =
+    YYYY-MM-DD in Luxembourg time (default today)."""
+    import datetime as dt  # pylint: disable=import-outside-toplevel
+
+    from eddie_weather import db, ground  # pylint: disable=import-outside-toplevel
+
+    try:
+        day = dt.date.fromisoformat(request.args.get("day") or pd.Timestamp.now(tz=ground.LOCAL).date().isoformat())
+    except ValueError:
+        return _error("day must be YYYY-MM-DD")
+    with _engine().begin() as conn:
+        db.ensure_tables(conn)
+        area = rain_area(conn)
+        answer = ground.ground(conn, ground.area_weights(conn, area), day)
+    answer["area"] = area.get("label")
+    response = jsonify(answer)
+    response.headers["Cache-Control"] = "max-age=600"
+    return response
+
+
 @blueprint.route("/weather/climate.json", methods=["GET"])
 def climate_route():
     """The climate around 2050 (2026-12-03): per season, the change of rain (%), temperature
@@ -680,6 +704,8 @@ def run(step: str):
         "publish": tasks.publish_layers.delay,
         "climate": tasks.update_climate.delay,
         "stations": lambda: tasks.update_stations.delay(payload.get("mode", "auto")),
+        "calibrate_all": lambda: tasks.calibrate_all.delay(bool(payload.get("force", False)),
+                                                           int(payload.get("iterations", 1500))),
         "calibrate": lambda: tasks.calibrate.delay(int(payload["gauge_id"]), payload["flow_csv"],
                                                    int(payload.get("iterations", 1500))),
     }

@@ -800,6 +800,49 @@
   var lastNote = "";
   var broken = false;
   var noteElement = null;
+
+  // The ground in one line (2026-12-06): soil wetter or drier than usual for the time of year,
+  // snow, air temperature, for the area and the day shown (GET /weather/ground.json). Asked once
+  // per day and area; not a map layer - it explains why the same rain floods one week and not
+  // the next.
+  var groundElement = null;
+  var groundAnswers = {};
+  var groundShown = null;
+
+  function isoLocalDay(ms) {
+    // en-CA formats dates as YYYY-MM-DD.
+    return new Date(ms).toLocaleDateString("en-CA", { timeZone: "Europe/Luxembourg" });
+  }
+
+  function setGround(text) {
+    if (groundElement && groundElement.textContent !== text) {
+      groundElement.textContent = text;
+    }
+  }
+
+  function showGround(ms) {
+    var day = isoLocalDay(ms);
+    var key = day + "|" + (area ? area.key : "");
+    if (groundShown === key) {
+      return;
+    }
+    groundShown = key;
+    if (groundAnswers[key]) {
+      setGround(groundAnswers[key]);
+      return;
+    }
+    fetch(BACKEND_URL + "/weather/ground.json?day=" + day)
+      .then(function (response) { return response.ok ? response.json() : null; })
+      .then(function (answer) {
+        if (answer && answer.text) {
+          groundAnswers[key] = answer.text;
+          if (groundShown === key) {
+            setGround(answer.text);
+          }
+        }
+      })
+      .catch(function () { /* the line is extra: leave it as it was */ });
+  }
   var checkbox = null;
 
   function note(text) {
@@ -889,6 +932,7 @@
       repaint();
     }
     note(describe(pair, answer));
+    showGround(pair.blend < 0.5 ? pair.a.ms : pair.b.ms);
   }
 
   // Terria stops drawing the map when nothing moves; while rain falls, it is asked to go on.
@@ -950,6 +994,13 @@
     noteElement.textContent = lastNote;
     box.insertBefore(label, areaRow);
     box.appendChild(noteElement);
+    groundElement = document.createElement("div");
+    groundElement.id = "eddie-ground-note";
+    groundElement.style.marginTop = "4px";
+    groundElement.title = "Soil water of the top metre (ERA5-Land) against the same time of year in 1991-2020, " +
+      "snow on the ground (snow routine of the river model) and air temperature, for the area shown.";
+    groundElement.textContent = groundShown && groundAnswers[groundShown] ? groundAnswers[groundShown] : "";
+    box.appendChild(groundElement);
     box.appendChild(climateSection());
     info.parentNode.insertBefore(box, info.nextSibling);
   }

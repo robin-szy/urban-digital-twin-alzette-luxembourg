@@ -25,6 +25,16 @@ measurements: 1 is perfect; it combines correlation, variability and bias.
 Calibration uses DDS, Dynamically Dimensioned Search (Tolson and Shoemaker, 2007, Water
 Resources Research 43), a simple global search widely used for hydrological models and
 needing nothing beyond numpy.
+
+Snow (2026-12-06): CemaNeige (Valery, Andreassian and Perrin, 2014, Journal of Hydrology 517),
+the degree-day snow routine paired with GR4J in airGR (CemaNeigeGR4J), one elevation layer
+(the Alzette basin lies between about 200 and 450 m). The day's precipitation is split into
+rain and snow by the air temperature, the snow builds a pack that melts on warm days, and GR4J
+receives the rain plus the melt. Two parameters: CTG (inertia of the pack's temperature) and
+Kf (degree-day melt factor, mm/degC/day); the constants are airGR's (melt from 0 degC, melt
+threshold 0.9 x the mean yearly snowfall, minimum melt speed 10 %). The rain/snow split uses
+the mean temperature only (USACE: all snow at -1 degC or below, all rain at 3 degC or above,
+linear between), as airGR does when no minimum and maximum temperatures are given.
 """
 
 from __future__ import annotations
@@ -374,6 +384,171 @@ def calibrate_gr4j(rain_mm, pet_mm, observed_mm, calibration_days: slice, valida
                 if abs(v - lo) <= 1e-6 * (hi - lo) or abs(v - hi) <= 1e-6 * (hi - lo)]
     return Calibration(
         params={name: float(v) for name, v in zip(PARAMETER_NAMES, best)},
+        calibration=kge(flow[scored], obs[scored]),
+        validation=kge(flow[validation_days], obs[validation_days]),
+        nse_calibration=nse(flow[scored], obs[scored]),
+        nse_validation=nse(flow[validation_days], obs[validation_days]),
+        at_bound=at_bound,
+    )
+
+
+# ---------------------------------------------------------------------------------------
+# Snow: CemaNeige (2026-12-06)
+# ---------------------------------------------------------------------------------------
+
+SNOW_PARAMETER_NAMES = ("ctg", "kf")
+SNOW_TYPICAL = (0.25, 3.74)  # airGR's starting values for CemaNeige
+SNOW_BOUNDS: Dict[str, Tuple[float, float]] = {"ctg": (0.0, 1.0), "kf": (0.0, 10.0)}
+SNOW_T_ALL_SNOW = -1.0  # degC: at or below, all precipitation is snow
+SNOW_T_ALL_RAIN = 3.0  # degC: at or above, all of it is rain
+SNOW_T_MELT = 0.0
+SNOW_MIN_SPEED = 0.1
+SNOW_THRESHOLD_SHARE = 0.9  # melt threshold = 0.9 x mean yearly snowfall
+
+
+def solid_fraction(temp_c) -> np.ndarray:
+    """Share of the precipitation that falls as snow, from the day's mean temperature (USACE)."""
+    temp = np.asarray(temp_c, dtype=float)
+    share = (SNOW_T_ALL_RAIN - temp) / (SNOW_T_ALL_RAIN - SNOW_T_ALL_SNOW)
+    return np.clip(np.nan_to_num(share, nan=0.0), 0.0, 1.0)
+
+
+def mean_yearly_snowfall(precip_mm, temp_c) -> float:
+    """Mean yearly snowfall (mm of water) of a daily series: sets CemaNeige's melt threshold."""
+    precip = np.nan_to_num(np.asarray(precip_mm, dtype=float), nan=0.0)
+    days = max(1, precip.shape[0])
+    return float((precip * solid_fraction(temp_c)).sum() * 365.25 / days)
+
+
+@dataclass
+class SnowState:
+    """What CemaNeige remembers from one day to the next."""
+
+    pack: float = 0.0  # G, snow water equivalent, mm
+    thermal: float = 0.0  # eTG, the pack's temperature, degC (never above 0)
+
+    def to_dict(self) -> dict:
+        return {"pack": self.pack, "thermal": self.thermal}
+
+    @classmethod
+    def from_dict(cls, value: Optional[dict]) -> "SnowState":
+        value = value or {}
+        return cls(float(value.get("pack", 0.0)), float(value.get("thermal", 0.0)))
+
+
+@dataclass
+class SnowResult:
+    """Daily outputs of CemaNeige (mm/day, the pack in mm)."""
+
+    liquid: np.ndarray  # rain + melt: what GR4J receives
+    snowfall: np.ndarray
+    melt: np.ndarray
+    pack: np.ndarray  # at the end of each day
+    state: SnowState
+
+
+def cemaneige(params: Sequence[float], precip_mm, temp_c, melt_threshold_mm: float,
+              state: Optional[SnowState] = None) -> SnowResult:
+    """Run CemaNeige day by day. ``params`` = (ctg, kf); NaN precipitation = 0, NaN temperature
+    = no snow that day. ``melt_threshold_mm``: 0.9 x the mean yearly snowfall (see
+    :func:`mean_yearly_snowfall`)."""
+    ctg, kf = (float(v) for v in params)
+    if not 0.0 <= ctg <= 1.0 or kf < 0.0:
+        raise ValueError("ctg must be in [0, 1] and kf not negative")
+    precip = np.nan_to_num(np.asarray(precip_mm, dtype=float), nan=0.0)
+    temp = np.asarray(temp_c, dtype=float)
+    if precip.shape != temp.shape:
+        raise ValueError("precipitation and temperature must have the same length")
+    fraction = solid_fraction(temp)
+    temp = np.nan_to_num(temp, nan=SNOW_T_ALL_RAIN)
+    threshold = max(float(melt_threshold_mm), 1e-6)
+    state = state or SnowState()
+    g, etg = state.pack, state.thermal
+    days = precip.shape[0]
+    liquid, snowfall, melt_out, pack = (np.empty(days) for _ in range(4))
+    for t in range(days):
+        p, tmean = precip[t], temp[t]
+        psol = p * fraction[t]
+        pliq = p - psol
+        g += psol
+        etg = min(0.0, ctg * etg + (1.0 - ctg) * tmean)
+        potential = min(g, kf * (tmean - SNOW_T_MELT)) if (etg == 0.0 and tmean > SNOW_T_MELT) else 0.0
+        ratio = g / threshold if g < threshold else 1.0
+        melt = ((1.0 - SNOW_MIN_SPEED) * ratio + SNOW_MIN_SPEED) * potential
+        g -= melt
+        liquid[t], snowfall[t], melt_out[t], pack[t] = pliq + melt, psol, melt, g
+    return SnowResult(liquid, snowfall, melt_out, pack, SnowState(g, etg))
+
+
+# ---------------------------------------------------------------------------------------
+# GR4J with snow (CemaNeigeGR4J)
+# ---------------------------------------------------------------------------------------
+
+SNOW_GR4J_NAMES = PARAMETER_NAMES + SNOW_PARAMETER_NAMES
+
+
+@dataclass
+class SnowGR4JResult:
+    """GR4J's outputs with the snow's."""
+
+    river: GR4JResult
+    snow: SnowResult
+
+    @property
+    def flow(self) -> np.ndarray:
+        return self.river.flow
+
+
+def gr4j_snow(params: Sequence[float], precip_mm, temp_c, pet_mm, melt_threshold_mm: float,
+              state: Optional[GR4JState] = None, snow_state: Optional[SnowState] = None) -> SnowGR4JResult:
+    """CemaNeige then GR4J: ``params`` = (x1, x2, x3, x4, ctg, kf)."""
+    params = list(params)
+    snow = cemaneige(params[4:6], precip_mm, temp_c, melt_threshold_mm, snow_state)
+    river = gr4j(params[:4], snow.liquid, pet_mm, state)
+    return SnowGR4JResult(river, snow)
+
+
+def calibrate_gr4j_snow(precip_mm, temp_c, pet_mm, observed_mm, calibration_days: slice, validation_days: slice,
+                        warmup_days: int = 365, iterations: int = 1500, seed: int = 1, restarts: int = 3) -> Calibration:
+    """As :func:`calibrate_gr4j`, with the snow: six parameters (x1..x4, ctg, kf) tuned together.
+    The melt threshold is set from the whole series' snowfall, as airGR does."""
+    precip = np.asarray(precip_mm, dtype=float)
+    temp = np.asarray(temp_c, dtype=float)
+    pet = np.asarray(pet_mm, dtype=float)
+    obs = np.asarray(observed_mm, dtype=float)
+    threshold = SNOW_THRESHOLD_SHARE * mean_yearly_snowfall(precip, temp)
+    lower = np.concatenate([_to_search([GR4J_BOUNDS[n][0] for n in PARAMETER_NAMES]),
+                            [SNOW_BOUNDS[n][0] for n in SNOW_PARAMETER_NAMES]])
+    upper = np.concatenate([_to_search([GR4J_BOUNDS[n][1] for n in PARAMETER_NAMES]),
+                            [SNOW_BOUNDS[n][1] for n in SNOW_PARAMETER_NAMES]])
+    end = calibration_days.stop
+    scored = slice(max(calibration_days.start or 0, warmup_days), end)
+
+    def unpack(z: np.ndarray) -> list:
+        return list(_from_search(z[:4])) + [float(z[4]), float(z[5])]
+
+    def objective(z: np.ndarray) -> float:
+        flow = gr4j_snow(unpack(z), precip[:end], temp[:end], pet[:end], threshold).flow
+        value = kge(flow[scored], obs[scored])["kge"]
+        return 1.0 - value if math.isfinite(value) else 10.0
+
+    typical = np.concatenate([_to_search(GR4J_TYPICAL), SNOW_TYPICAL])
+    best_z, best_value = None, float("inf")
+    for k in range(max(1, restarts)):
+        z, value, _n = dds(objective, lower, upper, iterations=iterations, seed=seed + k,
+                           start=typical if k == 0 else None)
+        if value < best_value:
+            best_z, best_value = z, value
+    best_z, best_value, _n = dds(objective, lower, upper, iterations=max(2, iterations // 2),
+                                 perturbation=0.05, seed=seed + 100, start=best_z)
+    best = unpack(best_z)
+    flow = gr4j_snow(best, precip, temp, pet, threshold).flow
+    at_bound = [name for name, v, lo, hi in zip(SNOW_GR4J_NAMES, best_z, lower, upper)
+                if abs(v - lo) <= 1e-6 * (hi - lo) or abs(v - hi) <= 1e-6 * (hi - lo)]
+    params = {name: float(v) for name, v in zip(SNOW_GR4J_NAMES, best)}
+    params["melt_threshold_mm"] = threshold
+    return Calibration(
+        params=params,
         calibration=kge(flow[scored], obs[scored]),
         validation=kge(flow[validation_days], obs[validation_days]),
         nse_calibration=nse(flow[scored], obs[scored]),

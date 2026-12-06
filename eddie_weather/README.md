@@ -25,6 +25,8 @@ Every value says what it is, so the map can say it too.
 | `temperature` | ERA5-Land (final), ICON (provisional): for the evaporation. |
 | `soil_moisture` | Water in the top metre of soil, **mm**, ERA5-Land (layers 0–7, 7–28, 28–100 cm). No forecast: the newest value is about 5 days old and is shown with its date. A day is the mean of its hours (a state, not a sum). |
 | `flow` | River flow at a gauge (GR4J), m³/s. |
+| `snow_pack` | Snow on the ground over a gauge's catchment, mm of water (CemaNeige, with the river model; 2026-12-06). |
+| `model_soil` | How full the river model's soil store is (share of its capacity, 0–1), per gauge (2026-12-06). |
 
 **Quality**, ranked: `measured` > `final` > `provisional`. A stored value is replaced only by one
 of the same or a better rank. A total (day to year) takes the lowest quality of its hours, and is
@@ -163,6 +165,40 @@ The river model is fed `rain` (ERA5), the rain it is tuned on, not `rain_best`. 
 measured rain would need it tuned on measured rain (CAMELS-LUX `RR_stn`); that is open until the
 origin of `RR_stn` is checked against the ASTA stations.
 
+## Temperature and soil moisture: in the background, and one line (2026-12-06)
+
+No map layers for them. They work in the background, in the river model:
+
+* **Snow** (`hydro.cemaneige`, CemaNeige of Valéry et al. 2014, as airGR pairs it with GR4J):
+  the day's precipitation is split into rain and snow by the mean temperature (all snow at
+  −1 °C or below, all rain at 3 °C or above), the snow builds a pack that melts on warm days
+  (degree-day), and GR4J receives the rain plus the melt. Two more parameters, CTG and Kf,
+  tuned with GR4J's four; the melt threshold is 0.9 × the mean yearly snowfall.
+* **Evaporation**: Oudin, from the temperature (as before).
+* **Soil**: GR4J's own soil store, kept per gauge (`model_soil`); at calibration it is checked
+  against the ERA5-Land soil moisture of the same catchment (`soil_check`, the correlation of
+  the daily values, in the model's scores).
+* **Calibration** (`calibrate_all`, daily at 05:10 UTC and `POST /weather/run/calibrate_all`):
+  each gauge not tuned with snow yet is tuned on its CAMELS-LUX flow (`WEATHER_CAMELS_FLOW_DIR`,
+  default `/app/data/camels_lux`) once the rain and temperature of November 2002 to October 2021
+  are stored; until then it reports the missing years. Then the flow runs forward daily
+  (`update_flow`), storing `flow`, `snow_pack` and `model_soil`. The state (GR4J's stores and the
+  snow) is saved at the end of the final days, so the forecast never enters the model's memory.
+
+And **one line** in the Rain panel, under the rain (`GET /weather/ground.json?day=`,
+`ground.py`), for the area and the day shown: *"Ground: wetter than usual for the time of year
+(soil water 312 mm, 82nd percentile of 1991–2020). No snow. Air 11 °C (from 7 to 14)."*
+
+* Soil: the area's ERA5-Land soil water against the same time of year (± 15 days) in 1991–2020,
+  in five classes (much drier, drier, about as usual, wetter, much wetter: below the 10th, 30th,
+  70th, 90th percentile, or above). ERA5-Land lags about 5 days: the newest stored day is used
+  and named. At least 10 reference years are needed; until then the line gives the value and
+  says how many of the 30 are stored.
+* Snow: the river model's snow pack of the gauge whose sub-catchment covers most of the area;
+  before the model is tuned, the same routine with its usual settings on the area's own
+  precipitation and temperature since 1 September, named an estimate.
+* Air: the area's mean, lowest and highest hourly temperature that day.
+
 ## The area of interest (Robin's AOI module)
 
 * `GET /weather/aoi` reads the current reach from the AOI module's tables (read only) and gives
@@ -198,7 +234,8 @@ A sub-catchment is whole: for a short reach it is larger than the land near the 
 | `sources.py` | Open-Meteo archive (ERA5, ERA5-Land) and forecast (ICON), call budget, retries |
 | `catchment.py` | Sub-catchments, grid weights, area averages, the fixed 1 km grid, station rain per area and per cell (IDW), levels of detail, volumes |
 | `geoserver.py` | The map layers in GeoServer (and their versions cut to the AOI): time dimension and colours, from the code |
-| `hydro.py` | GR4J, Oudin evaporation, KGE and NSE, DDS calibration |
+| `hydro.py` | GR4J, CemaNeige snow, Oudin evaporation, KGE and NSE, DDS calibration |
+| `ground.py` | The ground in one line: soil against the usual, snow, air (2026-12-06) |
 | `alzette.py` | The six gauges, their order, the model periods |
 | `camels.py`, `check_camels.py` | Reading CAMELS-LUX; quick model check on CAMELS-LUX alone |
 | `db.py` | The tables, every read and write, the quality ranks |
@@ -226,6 +263,7 @@ A sub-catchment is whole: for a short reach it is larger than the land near the 
 | every 15 minutes (:05, :20, :35, :50) | `update_stations` (live) | the newest measured hour, then the measured and the twin's rain; asked four times an hour, as the live service gives only the newest hour and the archive is about a day behind (each value is still one hour of rain) |
 | every hour at :20 | `update_forecast` | ICON from a week ago to a week ahead (provisional) |
 | every hour at :35 | `update_flow` | GR4J of the tuned gauges |
+| daily 05:10 | `calibrate_all` | tunes each gauge (GR4J with snow) once the history 2002–2021 is stored; until then reports the missing years |
 | every hour at :45 | `backfill` | one more year of reanalysis, then one year of soil moisture for the years fetched before it was added (newest first), while the day's budget allows |
 | every day at 06:50 | `update_stations` (recent) | last 3 days, for corrections and gaps |
 | every day at 07:10 | `catch_up` | reanalysis from the last final hour to the newest day |
@@ -301,8 +339,11 @@ create their tables.
   belongs to the hour before its label for 29 of 30 stations (27 November 2026).
 * Before 1979 ERA5 had no satellite data to work from: values of 1950–1978 (rain, temperature,
   soil moisture) are less certain than recent ones.
-* Soil moisture is modelled (ERA5-Land), not measured, and the river model does not use it:
-  GR4J keeps its own soil store. It is shown as an indicator of how wet the ground is.
+* Soil moisture is modelled (ERA5-Land), not measured, and the river model does not use it as an
+  input: GR4J keeps its own soil store, checked against it. It is shown, as one line, as an
+  indicator of how wet the ground is compared with the usual.
+* The snow routine has one elevation layer (the basin lies between about 200 and 450 m) and
+  splits rain and snow on the daily mean temperature only.
 * GR4J is a lumped model: one flow per gauge, no flooded areas.
 * Provisional values change until better ones arrive.
 
@@ -313,12 +354,9 @@ In this order, each one tested on the twin before the next:
 1. **Map panel**: the twin's precipitation per sub-catchment, labelled measured / model / forecast,
    shown as "Precipitation (rain and snow, mm of water)": the stored `rain` series is total
    precipitation, as in ERA5 and at the stations.
-2. **Snow and evaporation, with the river model's calibration**: GR4J with the CemaNeige snow
-   routine (from the precipitation and temperature already stored, no new download); the
-   evaporation (Oudin) and the model's soil store stored as series, so the map can show where
-   the precipitation went.
-3. **"Wetter than usual"**: soil moisture compared with its 1991–2020 normal (the WMO reference
-   period), once those years are stored.
+2. **Snow and evaporation, with the river model's calibration**: done 2026-12-06 (see
+   "Temperature and soil moisture"); no map layers, as decided then.
+3. **"Wetter than usual"**: done 2026-12-06, as one line in the Rain panel.
 
 Not planned: wind and pressure. They do not change where the water goes, and an average over a
 sub-catchment means little for them; if a module needs them, they belong at the station points.

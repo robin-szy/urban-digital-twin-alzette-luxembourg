@@ -215,15 +215,53 @@ def update_flow() -> dict:
 
 @app.task(name="eddie_weather.tasks.calibrate", soft_time_limit=3600, time_limit=3700)
 def calibrate(gauge_id: int, flow_csv: str, iterations: int = 1500) -> dict:
-    """Tune GR4J for one gauge on a CAMELS-LUX daily file (columns: date and Q in m3/s)."""
+    """Tune the river model for one gauge on a CAMELS-LUX daily file (columns: date and Q in
+    m3/s): GR4J with the snow (CemaNeige) since 2026-12-06; then the flow is run forward."""
     from eddie_weather import camels  # pylint: disable=import-outside-toplevel
 
     observed = camels.read_daily_flow(flow_csv)
     with _locked(f"calibrate-{gauge_id}") as conn:
         if conn is None:
             return _skipped("calibration")
-        return {"status": "success", **pipeline.calibrate_gauge(conn, pipeline.load_places(conn), gauge_id,
-                                                                observed, iterations=iterations)}
+        result = pipeline.calibrate_gauge(conn, pipeline.load_places(conn), gauge_id, observed, iterations=iterations)
+    update_flow.delay()
+    return {"status": "success", **result}
+
+
+# 2026-12-06: the CAMELS-LUX daily files (observed river flow) the river model is tuned on, as
+# docker-compose.override.yml mounts the dataset for the worker.
+CAMELS_FLOW_DIR = os.environ.get("WEATHER_CAMELS_FLOW_DIR", "/app/data/camels_lux")
+
+
+@app.task(name="eddie_weather.tasks.calibrate_all", soft_time_limit=600, time_limit=660)
+def calibrate_all(force: bool = False, iterations: int = 1500) -> dict:
+    """Tune the river model (GR4J with snow) of every gauge not tuned with snow yet, once the
+    rain and temperature of 2002-11 to 2021-10 are stored; one task per gauge. Run daily: until
+    the history is back it only reports the missing years (2026-12-06)."""
+    from eddie_weather import alzette  # pylint: disable=import-outside-toplevel
+
+    with _locked("calibrate-all") as conn:
+        if conn is None:
+            return _skipped("calibration")
+        places = pipeline.load_places(conn)
+        models = db.read_models(conn)
+        report = {}
+        for gauge in alzette.GAUGES:
+            model = models.get(gauge.camels_id)
+            if model is not None and "ctg" in model["params"] and not force:
+                report[gauge.name] = "tuned"
+                continue
+            gaps = pipeline.calibration_gaps(conn, places, gauge)
+            if gaps:
+                report[gauge.name] = f"waiting for the rain and temperature of {', '.join(gaps)}"
+                continue
+            try:
+                flow_csv = pipeline.camels_flow_file(CAMELS_FLOW_DIR, gauge.camels_id)
+            except FileNotFoundError as error:
+                report[gauge.name] = str(error)
+                continue
+            report[gauge.name] = f"tuning started ({calibrate.delay(gauge.camels_id, flow_csv, iterations).id})"
+        return {"status": "success", "gauges": report}
 
 
 @app.task(name="eddie_weather.tasks.publish_layers", soft_time_limit=300, time_limit=360)
@@ -379,6 +417,12 @@ def catch_up_on_startup(sender, **_kwargs) -> None:
 
 
 app.conf.beat_schedule.update({
+    # 2026-12-06: the river model with snow, tuned once the history 2002-2021 is back.
+    "eddie-weather-calibrate-daily": {
+        "task": "eddie_weather.tasks.calibrate_all",
+        "schedule": crontab(hour=5, minute=10),
+        "options": {"expires": 7200},
+    },
     # 2026-12-03: the climate around 2050, fetched once; the daily run goes on where the call
     # budget stopped it, and only checks afterwards.
     "eddie-weather-climate-daily": {

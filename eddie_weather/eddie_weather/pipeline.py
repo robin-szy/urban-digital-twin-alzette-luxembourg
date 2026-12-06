@@ -31,9 +31,9 @@ from eddie_weather import alzette, catchment, db, hydro, sources, stations
 log = logging.getLogger(__name__)
 
 UNITS = {"rain": "mm", "temperature": "degC", "flow": "m3/s", "rain_measured": "mm", "rain_best": "mm",
-         "station_coverage": "share", "soil_moisture": "mm"}
+         "station_coverage": "share", "soil_moisture": "mm", "snow_pack": "mm", "model_soil": "share"}
 HOW = {"rain": "sum", "temperature": "mean", "rain_measured": "sum", "rain_best": "sum", "station_coverage": "mean",
-       "soil_moisture": "mean"}
+       "soil_moisture": "mean", "snow_pack": "mean", "model_soil": "mean"}
 
 # What each stored series is (the API and the map say it with every value):
 #   rain           - model rain: ERA5 (final) or ICON (provisional); what the river model uses
@@ -58,6 +58,10 @@ ROLLUP_LEVELS = ("day", "month", "season", "year")
 KEEP_15MIN_DAYS = 7
 FLOW_SOURCE = "GR4J (tuned on CAMELS-LUX) on ERA5 rain"
 FLOW_SOURCE_PROVISIONAL = "GR4J on ICON forecast"
+# 2026-12-06: with the snow (CemaNeige) the model's other daily outputs are kept too, per gauge
+# catchment: the snow on the ground and how full the model's soil store is. Not shown on the map:
+# they explain the flow and feed the "wetter / drier than usual" line.
+SNOW_SOURCE = "CemaNeige (with GR4J, tuned on CAMELS-LUX)"
 BACKFILL_JOB = "archive"
 SOIL_JOB = "soil"
 FAR_FUTURE = pd.Timestamp("2200-01-01", tz="UTC")
@@ -944,10 +948,12 @@ def export_watersheds(conn: Connection, path: str) -> int:
 
 # --- river flow ---------------------------------------------------------------------------
 
-def model_inputs(conn: Connection, places: catchment.Places, gauge: alzette.Gauge, start, end) -> pd.DataFrame:
+def model_inputs(conn: Connection, places: catchment.Places, gauge: alzette.Gauge, start, end,
+                 soil: bool = False) -> pd.DataFrame:
     """Daily rain, temperature, evaporation (mm) and the share of final hours over a gauge's catchment.
 
-    Days run on UTC+1 all year, like the CAMELS-LUX flow the model is tuned on.
+    Days run on UTC+1 all year, like the CAMELS-LUX flow the model is tuned on. With ``soil``,
+    also the ERA5-Land soil moisture (mm, top metre), to check the model's soil store against.
     """
     subs = _sub_ids_above(gauge)
     columns = {}
@@ -966,14 +972,39 @@ def model_inputs(conn: Connection, places: catchment.Places, gauge: alzette.Gaug
             final_share = catchment.daily_for_model(flag, "mean")
     frame = pd.DataFrame(columns)
     frame["final"] = final_share.reindex(frame.index)
+    if soil:
+        long = db.read_values(conn, subs, "soil_moisture", "hour", start, end)
+        if long.empty:
+            frame["soil_moisture"] = np.nan
+        else:
+            block = db.wide(long, subs)
+            combined = pd.Series(places.combine(subs, block.to_numpy()), index=block.index)
+            frame["soil_moisture"] = catchment.daily_for_model(combined, "mean").reindex(frame.index)
     doy = frame.index.dayofyear.to_numpy()
     frame["pet"] = hydro.oudin_pet(frame["temperature"].to_numpy(), doy, alzette.LATITUDE_DEG)
     return frame
 
 
+def calibration_gaps(conn: Connection, places: catchment.Places, gauge: alzette.Gauge) -> List[str]:
+    """The hydrological years of the calibration window still missing rain or temperature."""
+    warm, val = alzette.WARMUP, alzette.VALIDATION
+    start = pd.Timestamp(warm[0]).tz_localize("UTC") - pd.Timedelta(hours=1)
+    end = pd.Timestamp(val[1]).tz_localize("UTC") + pd.Timedelta(hours=23)
+    days = pd.date_range(warm[0], val[1], freq="D")
+    inputs = model_inputs(conn, places, gauge, start, end).reindex(days)
+    missing = inputs[["rain", "pet"]].isna().any(axis=1)
+    return sorted({str(d.year) for d in days[missing.to_numpy()]})
+
+
 def calibrate_gauge(conn: Connection, places: catchment.Places, gauge_id: int, observed_m3s: pd.Series,
-                    iterations: int = 1500, seed: int = 1) -> dict:
-    """Tune GR4J for one gauge on CAMELS-LUX flow and the twin's own rain, and store it.
+                    iterations: int = 1500, seed: int = 1, snow: bool = True) -> dict:
+    """Tune the river model for one gauge on CAMELS-LUX flow and the twin's own rain and
+    temperature, and store it.
+
+    2026-12-06: with the snow (CemaNeige, six parameters) unless ``snow`` is False. The scores
+    also hold a check of the model's soil store against the ERA5-Land soil moisture of the same
+    catchment (correlation of the daily values): the store is the model's own idea of how wet the
+    ground is, and should rise and fall with the measured-from-satellite reanalysis.
 
     ``observed_m3s``: daily flow in m3/s, indexed by day (UTC+1 days, as CAMELS-LUX).
     """
@@ -981,7 +1012,7 @@ def calibrate_gauge(conn: Connection, places: catchment.Places, gauge_id: int, o
     warm, cal, val = alzette.WARMUP, alzette.CALIBRATION, alzette.VALIDATION
     start = pd.Timestamp(warm[0]).tz_localize("UTC") - pd.Timedelta(hours=1)
     end = pd.Timestamp(val[1]).tz_localize("UTC") + pd.Timedelta(hours=23)
-    inputs = model_inputs(conn, places, gauge, start, end)
+    inputs = model_inputs(conn, places, gauge, start, end, soil=True)
     days = pd.date_range(warm[0], val[1], freq="D")
     inputs = inputs.reindex(days)
     if inputs[["rain", "pet"]].isna().any().any():
@@ -991,12 +1022,48 @@ def calibrate_gauge(conn: Connection, places: catchment.Places, gauge_id: int, o
     position = {d: i for i, d in enumerate(days)}
     cal_days = slice(position[pd.Timestamp(cal[0])], position[pd.Timestamp(cal[1])] + 1)
     val_days = slice(position[pd.Timestamp(val[0])], position[pd.Timestamp(val[1])] + 1)
-    result = hydro.calibrate_gr4j(inputs["rain"].to_numpy(), inputs["pet"].to_numpy(), observed,
-                                  cal_days, val_days, warmup_days=cal_days.start, iterations=iterations, seed=seed)
-    scores = {"calibration": result.calibration, "validation": result.validation,
+    if snow:
+        result = hydro.calibrate_gr4j_snow(inputs["rain"].to_numpy(), inputs["temperature"].to_numpy(),
+                                           inputs["pet"].to_numpy(), observed, cal_days, val_days,
+                                           warmup_days=cal_days.start, iterations=iterations, seed=seed)
+        names = hydro.SNOW_GR4J_NAMES
+        run = hydro.gr4j_snow([result.params[n] for n in names], inputs["rain"].to_numpy(),
+                              inputs["temperature"].to_numpy(), inputs["pet"].to_numpy(),
+                              result.params["melt_threshold_mm"])
+        store = run.river.production_store
+    else:
+        result = hydro.calibrate_gr4j(inputs["rain"].to_numpy(), inputs["pet"].to_numpy(), observed,
+                                      cal_days, val_days, warmup_days=cal_days.start, iterations=iterations, seed=seed)
+        store = hydro.gr4j([result.params[n] for n in hydro.PARAMETER_NAMES], inputs["rain"].to_numpy(),
+                           inputs["pet"].to_numpy()).production_store
+    soil_check = _soil_check(store / result.params["x1"], inputs["soil_moisture"].to_numpy(), cal_days.start)
+    scores = {"model": "CemaNeigeGR4J" if snow else "GR4J", "calibration": result.calibration,
+              "validation": result.validation, "nse": {"calibration": result.nse_calibration,
+                                                       "validation": result.nse_validation},
+              "soil_check": soil_check,
               "periods": {"warmup": warm, "calibration": cal, "validation": val}, "at_bound": result.at_bound}
     db.save_model(conn, gauge_id, result.params, scores)
     return {"gauge": gauge.name, "params": result.params, **scores}
+
+
+def _soil_check(model_fill, era5_soil, first: int) -> dict:
+    """How well the model's soil store follows the ERA5-Land soil moisture (after the warm-up)."""
+    a, b = np.asarray(model_fill, dtype=float)[first:], np.asarray(era5_soil, dtype=float)[first:]
+    ok = np.isfinite(a) & np.isfinite(b)
+    if ok.sum() < 365:
+        return {"days": int(ok.sum()), "correlation": None, "note": "not enough ERA5-Land soil moisture stored"}
+    return {"days": int(ok.sum()), "correlation": round(float(np.corrcoef(a[ok], b[ok])[0, 1]), 3)}
+
+
+def camels_flow_file(directory: str, gauge_id: int) -> str:
+    """The CAMELS-LUX daily file of a gauge (timeseries/daily, as the dataset is laid out)."""
+    import os  # pylint: disable=import-outside-toplevel
+
+    name = f"CAMELS_LUX_hydromet_timeseries__daily_ID_{gauge_id:02d}.csv"
+    for candidate in (os.path.join(directory, name), os.path.join(directory, "timeseries", "daily", name)):
+        if os.path.isfile(candidate):
+            return candidate
+    raise FileNotFoundError(f"no {name} under {directory}")
 
 
 def update_flow(conn: Connection, places: catchment.Places, gauge_ids: Optional[Sequence[int]] = None,
@@ -1016,11 +1083,17 @@ def update_flow(conn: Connection, places: catchment.Places, gauge_ids: Optional[
             continue
         gauge = alzette.BY_ID[gauge_id]
         params = tuple(model["params"][k] for k in hydro.PARAMETER_NAMES)
+        snow = "ctg" in model["params"]  # 2026-12-06: tuned with the snow (CemaNeigeGR4J)
+        if snow:
+            params = params + (model["params"]["ctg"], model["params"]["kf"])
+            threshold = float(model["params"]["melt_threshold_mm"])
         if model["state_day"] is not None:
-            state = hydro.GR4JState.from_dict(model["state"])
+            saved = model["state"]
+            state = hydro.GR4JState.from_dict(saved.get("gr4j", saved))
+            snow_state = hydro.SnowState.from_dict(saved.get("snow"))
             first_day = pd.Timestamp(model["state_day"]) + pd.Timedelta(days=1)
         else:
-            state = None
+            state, snow_state = None, None
             first_day = pd.Timestamp(alzette.WARMUP[0])
         last_day = pd.Timestamp(today + dt.timedelta(days=horizon_days))
         inputs = model_inputs(conn, places, gauge, first_day.tz_localize("UTC") - pd.Timedelta(hours=1),
@@ -1036,17 +1109,44 @@ def update_flow(conn: Connection, places: catchment.Places, gauge_ids: Optional[
         final = (inputs["final"] >= 1.0 - 1e-9).to_numpy()
         n_final = int(np.argmin(final)) if not final.all() else len(final)
         written = 0
+
+        def run_model(part: pd.DataFrame, gr4j_state, snow_start):
+            if not snow:
+                return hydro.gr4j(params, part["rain"].to_numpy(), part["pet"].to_numpy(), gr4j_state), None
+            both = hydro.gr4j_snow(params, part["rain"].to_numpy(), part["temperature"].to_numpy(),
+                                   part["pet"].to_numpy(), threshold, gr4j_state, snow_start)
+            return both.river, both.snow
+
         if n_final:
-            run = hydro.gr4j(params, inputs["rain"].to_numpy()[:n_final], inputs["pet"].to_numpy()[:n_final], state)
-            written += _write_flow(conn, gauge, inputs.index[:n_final], run.flow, db.FINAL)
-            db.save_state(conn, gauge_id, run.state.to_dict(), inputs.index[n_final - 1].date())
+            part = inputs.iloc[:n_final]
+            run, snow_run = run_model(part, state, snow_state)
+            written += _write_flow(conn, gauge, part.index, run.flow, db.FINAL)
+            written += _write_model_state(conn, gauge, part.index, run, snow_run, params[0], db.FINAL)
+            saved = {"gr4j": run.state.to_dict()}
+            if snow_run is not None:
+                saved["snow"] = snow_run.state.to_dict()
+                snow_state = snow_run.state
+            db.save_state(conn, gauge_id, saved, inputs.index[n_final - 1].date())
             state = run.state
         if n_final < len(inputs):
             rest = inputs.iloc[n_final:]
-            run = hydro.gr4j(params, rest["rain"].to_numpy(), rest["pet"].to_numpy(), state)
+            run, snow_run = run_model(rest, state, snow_state)
             written += _write_flow(conn, gauge, rest.index, run.flow, db.PROVISIONAL)
+            written += _write_model_state(conn, gauge, rest.index, run, snow_run, params[0], db.PROVISIONAL)
         report[gauge_id] = {"final_days": n_final, "provisional_days": len(inputs) - n_final, "rows": written}
     return report
+
+
+def _write_model_state(conn: Connection, gauge: alzette.Gauge, days: pd.DatetimeIndex, run, snow_run,
+                       x1: float, quality: str) -> int:
+    """The model's soil store (share of its capacity, 0-1) and, with the snow, the snow pack (mm)."""
+    times = days.tz_localize("UTC") - pd.Timedelta(hours=1)
+    written = db.write_values(conn, pd.DataFrame({gauge.catchment_id: run.production_store / x1}, index=times),
+                              "model_soil", "day", UNITS["model_soil"], quality, SNOW_SOURCE)
+    if snow_run is not None:
+        written += db.write_values(conn, pd.DataFrame({gauge.catchment_id: snow_run.pack}, index=times),
+                                   "snow_pack", "day", UNITS["snow_pack"], quality, SNOW_SOURCE)
+    return written
 
 
 def _write_flow(conn: Connection, gauge: alzette.Gauge, days: pd.DatetimeIndex, flow_mm, quality: str) -> int:
