@@ -1228,8 +1228,9 @@ def _alert_levels(conn: Connection, station_id: int) -> Optional[List[float]]:
 
 
 def describe_river(gauges: Sequence[dict]) -> str:
-    """One line: measured and model level at the stations whose curve is good, and the highest
-    level the model expects in the coming days."""
+    """One line for the gauges whose curve is good: the day's measured and modelled level, where
+    the model takes the river in the next days (rising to its highest, or falling), and the alert
+    level reached (measured first, else modelled)."""
     parts = []
     for g in gauges:
         if g["trust"] != "good":
@@ -1239,19 +1240,30 @@ def describe_river(gauges: Sequence[dict]) -> str:
             bits.append(f"measured {g['measured_cm'] / 100:.2f} m")
         if g["model_cm"] is not None:
             bits.append(f"model {g['model_cm'] / 100:.2f} m")
-        if g.get("highest_ahead"):
-            day = dt.date.fromisoformat(g["highest_ahead"]["day"])
-            bits.append(f"highest ahead {g['highest_ahead']['cm'] / 100:.2f} m on {day:%a %d/%m}")
+        now = g["measured_cm"] if g["measured_cm"] is not None else g["model_cm"]
+        reference = g["model_cm"] if g["model_cm"] is not None else g["measured_cm"]
         alert = g.get("alert_levels_cm")
-        top = max([v for v in (g["measured_cm"], g["model_cm"], (g.get("highest_ahead") or {}).get("cm")) if v is not None],
-                  default=None)
-        if alert and top is not None and top >= alert[0]:
-            bits.append("above the first alert level" if top < alert[1] else "above the second alert level")
+        ahead = g.get("highest_ahead")
+        if ahead and reference is not None:
+            day = dt.date.fromisoformat(ahead["day"])
+            if ahead["cm"] > reference + 5.0:
+                rising = f"rising to {ahead['cm'] / 100:.2f} m by {day:%a %d/%m}"
+                if alert and ahead["cm"] >= alert[0] and (now is None or now < alert[0]):
+                    rising += " (" + _alert_name(ahead["cm"], alert) + ")"
+                bits.append(rising)
+            else:
+                bits.append("falling or steady in the next days")
+        if alert and now is not None and now >= alert[0]:
+            bits.append(_alert_name(now, alert))
         if bits:
             parts.append(f"{g['station']}: " + ", ".join(bits))
     if not parts:
         return ""
     return "River (daily mean levels): " + "; ".join(parts) + "."
+
+
+def _alert_name(cm: float, alert: Sequence[float]) -> str:
+    return "above the second alert level" if cm >= alert[1] else "above the first alert level"
 
 
 def update_flow(conn: Connection, places: catchment.Places, gauge_ids: Optional[Sequence[int]] = None,

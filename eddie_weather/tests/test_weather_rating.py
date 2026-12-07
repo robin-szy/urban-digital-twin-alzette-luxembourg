@@ -150,8 +150,21 @@ def test_the_flow_run_writes_the_level_and_the_river_line_reads_it(conn):
     assert pfaffenthal["alert_levels_cm"] == [220.0, 270.0]
     text = answer["text"]
     assert text.startswith("River (daily mean levels): Pfaffenthal: measured 0.95 m, model ")
-    assert "highest ahead" in text and "on Thu 10/12" in text and "above the second alert level" in text
+    # 140 m3/s on Thursday is far above the alert levels (220 / 270 cm); today is not.
+    assert "rising to" in text and "by Thu 10/12 (above the second alert level)" in text
+    assert text.count("alert level") == 1
     assert "Livange" not in text        # its curve is not for floods: not in the line
+
+
+def test_the_river_line_says_falling_and_the_alert_reached():
+    gauge = {"trust": "good", "station": "Pfaffenthal", "measured_cm": 398.0, "model_cm": 270.0,
+             "highest_ahead": {"day": "2021-07-16", "cm": 111.0}, "alert_levels_cm": [220.0, 270.0]}
+    line = pipeline.describe_river([gauge])
+    assert line == ("River (daily mean levels): Pfaffenthal: measured 3.98 m, model 2.70 m, "
+                    "falling or steady in the next days, above the second alert level.")
+    quiet = dict(gauge, measured_cm=11.0, model_cm=None, highest_ahead=None)
+    assert pipeline.describe_river([quiet]) == "River (daily mean levels): Pfaffenthal: measured 0.11 m."
+    assert pipeline.describe_river([dict(gauge, trust="approximate")]) == ""
 
 
 def hydro_factor(gauge):

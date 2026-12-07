@@ -235,7 +235,10 @@ clock, 14 December 2017 to 31 October 2021: about 134,000 pairs per gauge.
   and in the `fit_ratings` task's answer): two errors add up there, the river model's and the curve's.
 * **`GET /weather/river.json?day=`**: per gauge, the measured daily mean level and latest reading,
   the model's level, the highest level the model expects in the next 7 days, the alert levels and
-  the trust; and one line with the gauges whose curve is `good`.
+  the trust; and one line with the gauges whose curve is `good`, e.g. for 15 July 2021:
+  "Pfaffenthal: measured 3.98 m, model 2.70 m, falling or steady in the next days, above the
+  second alert level". The line is shown in the Rain panel under the Ground line
+  (`weather-rain3d.js`), for the day the map shows; for today it is asked again every hour.
 
 Limits: the curves come from 2017–2021; a river bed that changes later shifts them (the
 year-by-year ratio is printed with the scores: steady at Pfaffenthal, Mersch and Ettelbrück, a

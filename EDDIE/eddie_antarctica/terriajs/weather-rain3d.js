@@ -843,6 +843,44 @@
       })
       .catch(function () { /* the line is extra: leave it as it was */ });
   }
+
+  // The river in one line (Lagloire, 2026-12-07): the measured and the river model's daily level
+  // at the gauges whose rating curve is good, and where the model takes the river in the next
+  // days (GET /weather/river.json). Asked once per day shown; for today, once an hour, as the
+  // gauges measure every 15 minutes.
+  var riverElement = null;
+  var riverAnswers = {};
+  var riverShown = null;
+
+  function setRiver(text) {
+    if (riverElement && riverElement.textContent !== text) {
+      riverElement.textContent = text;
+    }
+  }
+
+  function showRiver(ms) {
+    var day = isoLocalDay(ms);
+    var key = day === isoLocalDay(Date.now()) ? day + "|" + new Date().getHours() : day;
+    if (riverShown === key) {
+      return;
+    }
+    riverShown = key;
+    if (riverAnswers[key] !== undefined) {
+      setRiver(riverAnswers[key]);
+      return;
+    }
+    fetch(BACKEND_URL + "/weather/river.json?day=" + day)
+      .then(function (response) { return response.ok ? response.json() : null; })
+      .then(function (answer) {
+        if (answer && typeof answer.text === "string") {
+          riverAnswers[key] = answer.text;
+          if (riverShown === key) {
+            setRiver(answer.text);
+          }
+        }
+      })
+      .catch(function () { /* the line is extra: leave it as it was */ });
+  }
   var checkbox = null;
 
   function note(text) {
@@ -933,6 +971,7 @@
     }
     note(describe(pair, answer));
     showGround(pair.blend < 0.5 ? pair.a.ms : pair.b.ms);
+    showRiver(pair.blend < 0.5 ? pair.a.ms : pair.b.ms);
   }
 
   // Terria stops drawing the map when nothing moves; while rain falls, it is asked to go on.
@@ -1001,6 +1040,14 @@
       "snow on the ground (snow routine of the river model) and air temperature, for the area shown.";
     groundElement.textContent = groundShown && groundAnswers[groundShown] ? groundAnswers[groundShown] : "";
     box.appendChild(groundElement);
+    riverElement = document.createElement("div");
+    riverElement.id = "eddie-river-note";
+    riverElement.style.marginTop = "4px";
+    riverElement.title = "Daily mean water levels (m above the gauge zero): measured by the AGE gauges, and the " +
+      "river model's flow turned into a level with each gauge's rating curve (fitted on 2017-2021). Only " +
+      "gauges whose curve holds for floods are listed. Daily means: a flash flood peaks higher within the day.";
+    riverElement.textContent = riverShown && riverAnswers[riverShown] ? riverAnswers[riverShown] : "";
+    box.appendChild(riverElement);
     box.appendChild(climateSection());
     info.parentNode.insertBefore(box, info.nextSibling);
   }
