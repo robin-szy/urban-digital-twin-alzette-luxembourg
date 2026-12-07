@@ -276,6 +276,42 @@ def nse(simulated, observed) -> float:
     return float(1.0 - ((sim - obs) ** 2).sum() / ((obs - obs.mean()) ** 2).sum())
 
 
+HIGH_FLOW_SHARE = 0.10   # "high flows": the 10 % of days with the highest observed flow
+
+
+def high_flow_nse(simulated, observed, share: float = HIGH_FLOW_SHARE) -> float:
+    """NSE on the high-flow days only (2026-12-07): the squared errors of the days whose observed
+    flow is among the highest ``share``, against how far those days stand above the mean flow of
+    all days. 1 is perfect; it falls fast when the floods come out too low or too high."""
+    sim = np.asarray(simulated, dtype=float)
+    obs = np.asarray(observed, dtype=float)
+    ok = np.isfinite(sim) & np.isfinite(obs)
+    sim, obs = sim[ok], obs[ok]
+    if sim.size < 20:
+        return float("nan")
+    high = obs >= np.quantile(obs, 1.0 - share)
+    spread = float(((obs[high] - obs.mean()) ** 2).sum())
+    if spread == 0:
+        return float("nan")
+    return float(1.0 - ((sim[high] - obs[high]) ** 2).sum() / spread)
+
+
+# What the tuning aims at (2026-12-07):
+#   "kge"    - KGE: timing, volume and variability in balance over all days (the default);
+#   "floods" - half KGE, half the high-flow NSE: the same balance, with the floods weighing more.
+OBJECTIVES = ("kge", "floods")
+
+
+def objective_score(simulated, observed, objective: str = "kge") -> float:
+    """The score the tuning maximises (see OBJECTIVES)."""
+    if objective not in OBJECTIVES:
+        raise ValueError(f"objective must be one of {OBJECTIVES}")
+    value = kge(simulated, observed)["kge"]
+    if objective == "floods":
+        value = 0.5 * value + 0.5 * high_flow_nse(simulated, observed)
+    return value
+
+
 # ---------------------------------------------------------------------------------------
 # Calibration
 # ---------------------------------------------------------------------------------------
@@ -327,6 +363,10 @@ class Calibration:
     nse_calibration: float
     nse_validation: float
     at_bound: list  # parameter names that ended on a limit of the search
+    # 2026-12-07: the tuning target, and the fit on the highest flows of each period.
+    objective: str = "kge"
+    high_flow_nse_calibration: float = float("nan")
+    high_flow_nse_validation: float = float("nan")
 
 
 def _to_search(params: Sequence[float]) -> np.ndarray:
@@ -341,7 +381,8 @@ def _from_search(z: Sequence[float]) -> Tuple[float, float, float, float]:
 
 def calibrate_gr4j(rain_mm, pet_mm, observed_mm, calibration_days: slice, validation_days: slice,
                    warmup_days: int = 365, iterations: int = 1500, seed: int = 1, restarts: int = 3,
-                   bounds: Optional[Dict[str, Tuple[float, float]]] = None) -> Calibration:
+                   bounds: Optional[Dict[str, Tuple[float, float]]] = None,
+                   objective: str = "kge") -> Calibration:
     """Tune GR4J for the best KGE on ``calibration_days`` and score it on ``validation_days``.
 
     The model always runs from the first day of the series, so the ``warmup_days`` before
@@ -362,13 +403,16 @@ def calibrate_gr4j(rain_mm, pet_mm, observed_mm, calibration_days: slice, valida
     first_scored = max(calibration_days.start or 0, warmup_days)
     scored = slice(first_scored, end)
 
-    def objective(x: np.ndarray) -> float:
+    if objective not in OBJECTIVES:
+        raise ValueError(f"objective must be one of {OBJECTIVES}")
+
+    def loss(x: np.ndarray) -> float:
         flow = gr4j(x, rain[:end], pet[:end]).flow
-        value = kge(flow[scored], obs[scored])["kge"]
+        value = objective_score(flow[scored], obs[scored], objective)
         return 1.0 - value if math.isfinite(value) else 10.0
 
     def search_objective(z: np.ndarray) -> float:
-        return objective(_from_search(z))
+        return loss(_from_search(z))
 
     best_z, best_value = None, float("inf")
     for k in range(max(1, restarts)):
@@ -389,6 +433,9 @@ def calibrate_gr4j(rain_mm, pet_mm, observed_mm, calibration_days: slice, valida
         nse_calibration=nse(flow[scored], obs[scored]),
         nse_validation=nse(flow[validation_days], obs[validation_days]),
         at_bound=at_bound,
+        objective=objective,
+        high_flow_nse_calibration=high_flow_nse(flow[scored], obs[scored]),
+        high_flow_nse_validation=high_flow_nse(flow[validation_days], obs[validation_days]),
     )
 
 
@@ -509,9 +556,12 @@ def gr4j_snow(params: Sequence[float], precip_mm, temp_c, pet_mm, melt_threshold
 
 
 def calibrate_gr4j_snow(precip_mm, temp_c, pet_mm, observed_mm, calibration_days: slice, validation_days: slice,
-                        warmup_days: int = 365, iterations: int = 1500, seed: int = 1, restarts: int = 3) -> Calibration:
+                        warmup_days: int = 365, iterations: int = 1500, seed: int = 1, restarts: int = 3,
+                        objective: str = "kge") -> Calibration:
     """As :func:`calibrate_gr4j`, with the snow: six parameters (x1..x4, ctg, kf) tuned together.
     The melt threshold is set from the whole series' snowfall, as airGR does."""
+    if objective not in OBJECTIVES:
+        raise ValueError(f"objective must be one of {OBJECTIVES}")
     precip = np.asarray(precip_mm, dtype=float)
     temp = np.asarray(temp_c, dtype=float)
     pet = np.asarray(pet_mm, dtype=float)
@@ -527,19 +577,19 @@ def calibrate_gr4j_snow(precip_mm, temp_c, pet_mm, observed_mm, calibration_days
     def unpack(z: np.ndarray) -> list:
         return list(_from_search(z[:4])) + [float(z[4]), float(z[5])]
 
-    def objective(z: np.ndarray) -> float:
+    def loss(z: np.ndarray) -> float:
         flow = gr4j_snow(unpack(z), precip[:end], temp[:end], pet[:end], threshold).flow
-        value = kge(flow[scored], obs[scored])["kge"]
+        value = objective_score(flow[scored], obs[scored], objective)
         return 1.0 - value if math.isfinite(value) else 10.0
 
     typical = np.concatenate([_to_search(GR4J_TYPICAL), SNOW_TYPICAL])
     best_z, best_value = None, float("inf")
     for k in range(max(1, restarts)):
-        z, value, _n = dds(objective, lower, upper, iterations=iterations, seed=seed + k,
+        z, value, _n = dds(loss, lower, upper, iterations=iterations, seed=seed + k,
                            start=typical if k == 0 else None)
         if value < best_value:
             best_z, best_value = z, value
-    best_z, best_value, _n = dds(objective, lower, upper, iterations=max(2, iterations // 2),
+    best_z, best_value, _n = dds(loss, lower, upper, iterations=max(2, iterations // 2),
                                  perturbation=0.05, seed=seed + 100, start=best_z)
     best = unpack(best_z)
     flow = gr4j_snow(best, precip, temp, pet, threshold).flow
@@ -554,4 +604,7 @@ def calibrate_gr4j_snow(precip_mm, temp_c, pet_mm, observed_mm, calibration_days
         nse_calibration=nse(flow[scored], obs[scored]),
         nse_validation=nse(flow[validation_days], obs[validation_days]),
         at_bound=at_bound,
+        objective=objective,
+        high_flow_nse_calibration=high_flow_nse(flow[scored], obs[scored]),
+        high_flow_nse_validation=high_flow_nse(flow[validation_days], obs[validation_days]),
     )

@@ -279,6 +279,62 @@ def calibrate_all(force: bool = False, iterations: int = 1500) -> dict:
         return {"status": "success", "gauges": report}
 
 
+@app.task(name="eddie_weather.tasks.flood_tuning", soft_time_limit=3600, time_limit=3700)
+def flood_tuning(gauge_id: int, flow_csv: str, iterations: int = 1500) -> dict:
+    """Tune one gauge again with the floods weighing more, as a trial next to the model in use,
+    and compare both on the test years (Lagloire, 2026-12-07). Nothing in use changes."""
+    from eddie_weather import camels  # pylint: disable=import-outside-toplevel
+
+    observed = camels.read_daily_flow(flow_csv)
+    with _locked(f"calibrate-{gauge_id}") as conn:
+        if conn is None:
+            return _skipped("calibration")
+        comparison = pipeline.try_flood_tuning(conn, pipeline.load_places(conn), gauge_id, observed,
+                                               iterations=iterations)
+    return {"status": "success", **comparison}
+
+
+@app.task(name="eddie_weather.tasks.flood_tuning_all", soft_time_limit=120, time_limit=180)
+def flood_tuning_all(gauge_ids=None, iterations: int = 1500) -> dict:
+    """Start the flood trial of every tuned gauge (or of ``gauge_ids``), one task per gauge."""
+    from eddie_weather import alzette  # pylint: disable=import-outside-toplevel
+
+    engine = setup_environment.get_database()
+    with engine.begin() as conn:
+        db.ensure_tables(conn)
+        models = db.read_models(conn)
+    report = {}
+    for gauge in alzette.GAUGES:
+        if gauge_ids and gauge.camels_id not in gauge_ids:
+            continue
+        if gauge.camels_id not in models:
+            report[gauge.name] = "not tuned yet"
+            continue
+        try:
+            flow_csv = pipeline.camels_flow_file(CAMELS_FLOW_DIR, gauge.camels_id)
+        except FileNotFoundError as error:
+            report[gauge.name] = str(error)
+            continue
+        report[gauge.name] = f"trial started ({flood_tuning.delay(gauge.camels_id, flow_csv, iterations).id})"
+    return {"status": "success", "gauges": report}
+
+
+@app.task(name="eddie_weather.tasks.use_flood_tuning", soft_time_limit=1800, time_limit=1900)
+def use_flood_tuning(gauge_ids) -> dict:
+    """Make the trials of these gauges the models in use, run their flow again from the start
+    (and so their water level), and check the levels against the measured ones again."""
+    if not gauge_ids:
+        return {"status": "error", "message": 'name the gauges to switch, e.g. {"gauges": [3, 5]}'}
+    with _locked("flow") as conn:
+        if conn is None:
+            return _skipped("flow")
+        used = {str(g): pipeline.use_trial(conn, int(g)) for g in gauge_ids}
+        flow = pipeline.update_flow(conn, pipeline.load_places(conn))
+        levels = pipeline.rebuild_levels(conn, [int(g) for g, text in used.items() if text != "no trial"])
+        return {"status": "success", "used": used, "flow": {str(k): v for k, v in flow.items()},
+                "levels": {str(k): v["check"] for k, v in levels.items()}}
+
+
 @app.task(name="eddie_weather.tasks.publish_layers", soft_time_limit=300, time_limit=360)
 def publish_layers() -> dict:
     """The weather's map layers in GeoServer (workspace ``weather``): time dimension and colours

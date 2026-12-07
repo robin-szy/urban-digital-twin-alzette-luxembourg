@@ -184,6 +184,19 @@ climate_table = sa.Table(
     sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
 )
 
+# A trial tuning of the river model, kept next to the model in use until chosen (Lagloire,
+# 2026-12-07: the tuning that weighs the floods more, compared before it replaces anything).
+TRIALS = "weather_model_trials"
+trials_table = sa.Table(
+    TRIALS, metadata,
+    sa.Column("gauge_id", sa.Integer, primary_key=True),
+    sa.Column("objective", sa.Text, nullable=False),
+    sa.Column("params", sa.Text, nullable=False),     # JSON, as weather_models.params
+    sa.Column("scores", sa.Text, nullable=False),     # JSON, as weather_models.scores
+    sa.Column("comparison", sa.Text, nullable=False), # JSON: the model in use and the trial, side by side
+    sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+)
+
 # Rating curves, flow <-> water level per gauge (Lagloire, 2026-12-07; eddie_weather.rating).
 RATINGS = "weather_ratings"
 ratings_table = sa.Table(
@@ -548,6 +561,29 @@ def read_models(conn: Connection) -> Dict[int, dict]:
         item["state"] = json.loads(item["state"]) if item["state"] else None
         out[item["gauge_id"]] = item
     return out
+
+
+def save_trial(conn: Connection, gauge_id: int, objective: str, params: dict, scores: dict, comparison: dict) -> None:
+    stmt = _insert(conn)(trials_table).values(gauge_id=gauge_id, objective=objective, params=json.dumps(params),
+                                              scores=json.dumps(scores), comparison=json.dumps(comparison),
+                                              created_at=_now())
+    stmt = stmt.on_conflict_do_update(index_elements=["gauge_id"], set_={
+        c: stmt.excluded[c] for c in ("objective", "params", "scores", "comparison", "created_at")})
+    conn.execute(stmt)
+
+
+def read_trials(conn: Connection) -> Dict[int, dict]:
+    out = {}
+    for row in conn.execute(sa.select(trials_table)).mappings():
+        item = dict(row)
+        for key in ("params", "scores", "comparison"):
+            item[key] = json.loads(item[key])
+        out[item["gauge_id"]] = item
+    return out
+
+
+def delete_trial(conn: Connection, gauge_id: int) -> None:
+    conn.execute(sa.delete(trials_table).where(trials_table.c.gauge_id == gauge_id))
 
 
 def save_rating(conn: Connection, gauge_id: int, station_id: int, station_name: str, curve: dict,

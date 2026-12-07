@@ -17,7 +17,8 @@ GET  /weather/terria/rain/<date>.json a Terria init file showing that day's rain
 GET  /weather/wms/<date>/capabilities.xml  GeoServer's capabilities of the weather layers, time narrowed to that day
 GET  /weather/wms/period/capabilities.xml?start=&end=  the same, narrowed to the hours [start, end) (UTC)
 GET  /weather/wms/latest/capabilities.xml  the same without time: the layers as they are now (newest hour)
-POST /weather/run/<step>             start a step now (setup, backfill, catch_up, forecast, stations, flow, calibrate, ratings, publish)
+POST /weather/run/<step>             start a step now (setup, backfill, catch_up, forecast, stations, flow, calibrate, ratings,
+                                     flood_tuning, use_flood_tuning, publish)
 
 The variables: ``rain_best`` is the twin's rain (measured where the stations cover an area,
 else ERA5, else the forecast; every value says which), the default. ``rain`` is the model rain
@@ -712,6 +713,8 @@ def status():
             "ratings": {str(k): {"station": r["station_name"], "trust": r["trust"], "curve": r["curve"],
                                  "scores": r["scores"], "fitted_at": str(r["fitted_at"])}
                         for k, r in db.read_ratings(conn).items()},
+            "trials": {str(k): {"comparison": t["comparison"], "created_at": str(t["created_at"])}
+                       for k, t in db.read_trials(conn).items()},
         }
     response = jsonify(answer)
     response.headers["Cache-Control"] = "no-store"
@@ -734,6 +737,11 @@ def run(step: str):
         "climate": tasks.update_climate.delay,
         "stations": lambda: tasks.update_stations.delay(payload.get("mode", "auto")),
         "ratings": lambda: tasks.fit_ratings.delay(bool(payload.get("force", False))),
+        # 2026-12-07: the river model tuned with the floods weighing more, as a trial; then, by
+        # choice, used ({"gauges": [3, 5]}).
+        "flood_tuning": lambda: tasks.flood_tuning_all.delay(payload.get("gauges"),
+                                                             int(payload.get("iterations", 1500))),
+        "use_flood_tuning": lambda: tasks.use_flood_tuning.delay(list(payload.get("gauges") or [])),
         "calibrate_all": lambda: tasks.calibrate_all.delay(bool(payload.get("force", False)),
                                                            int(payload.get("iterations", 1500))),
         "calibrate": lambda: tasks.calibrate.delay(int(payload["gauge_id"]), payload["flow_csv"],

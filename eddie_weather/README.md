@@ -200,6 +200,26 @@ And **one line** in the Rain panel, under the rain (`GET /weather/ground.json?da
   precipitation and temperature since 1 September, named an estimate.
 * Air: the area's mean, lowest and highest hourly temperature that day.
 
+## Tuning for floods, as a trial (2026-12-07)
+
+The river model is tuned on **KGE**: timing, volume and variability in balance over all days of
+2004–2015. That is good on average (NSE 0.69–0.79), but a rare flood weighs little in it: on
+15 July 2021 (a test year, never used for tuning) it gave 66 m³/s at Pfaffenthal where 114
+were measured. A second target, **`floods`**, is half KGE and half a **high-flow NSE** (the
+squared errors of the 10 % highest-flow days, `hydro.high_flow_nse`), so the floods weigh more.
+
+It runs as a **trial**: tuned again next to the model in use (table `weather_model_trials`),
+both checked on the same test years (Nov 2015 – Oct 2021) by `pipeline.flood_check`: NSE, KGE,
+high-flow NSE, each year's highest flow against the measured one, the July 2021 flood, and the
+summer low flows (the price a flood tuning may pay). A verdict sums it up: *better for floods,
+ordinary days kept*, *a trade-off*, or *not better*. Nothing in use changes until chosen:
+
+* `POST /weather/run/flood_tuning` (optionally `{"gauges": [3]}`): one trial per tuned gauge,
+  about as long as a tuning; the comparisons are under `trials` in `GET /weather/status`.
+* `POST /weather/run/use_flood_tuning` with `{"gauges": [3, 5]}`: those trials become the
+  models in use, their flow (and so their water level) is run again from 2002, and the levels
+  are checked against the measured ones again.
+
 ## The water level: rating curves (2026-12-07)
 
 The river model gives flow (m³/s); people, the flood services and the twin's water surface read a
@@ -297,6 +317,7 @@ A sub-catchment is whole: for a short reach it is larger than the land near the 
 * `weather_values`: place, variable, level (`15min` … `year`), time (UTC, start), value, unit, quality, source, complete.
 * `weather_station_sites`, `weather_station_values`: the stations and their hourly rain (UTC, start of hour, plus the source's own label).
 * `weather_models`: the tuned GR4J of each gauge, its scores and saved state.
+* `weather_model_trials`: a trial tuning per gauge (the `floods` target) and its comparison with the model in use, until chosen (2026-12-07).
 * `weather_ratings`: the rating curve of each gauge, its level station, scores (with the model's levels against the measured ones) and trust (2026-12-07). `water_level_history` (the gauge collector's) is only read.
 * `weather_grid_cells`, `weather_grid_values`: the 1 km cells (with a `geometry` column) and the map's hourly rain per cell.
 * `weather_jobs`: the backfill log, so a restart resumes where it stopped; also the days asked for on the map.
@@ -345,7 +366,7 @@ fetched before it was added costs about 800 calls a year (ERA5-Land only). The s
 | `GET /weather/climate.json` | the climate around 2050: change of rain, temperature and heavy-rain days per season (median and range of 7 models) |
 | `GET /weather/map/cells.json?start=…&end=…` or `?latest=3` | the rain of each 1 km cell per hour (stations' map, or the model rain per sub-catchment for older hours), for the falling rain; `no_data` (404) when neither is stored |
 | `GET /weather/terria/rain/<date>.json` | Terria init file: that day's rain (sub-catchments, and the map when stations measured) |
-| `POST /weather/run/<setup\|backfill\|catch_up\|forecast\|stations\|flow\|calibrate\|calibrate_all\|ratings\|publish>` | starts a step now (`ratings` with `{"force": true}` refits every curve) |
+| `POST /weather/run/<setup\|backfill\|catch_up\|forecast\|stations\|flow\|calibrate\|calibrate_all\|ratings\|flood_tuning\|use_flood_tuning\|publish>` | starts a step now (`ratings` with `{"force": true}` refits every curve; see "Tuning for floods") |
 
 Dates without a zone (`2025-12-01`) are Luxembourg time. `level=auto` picks the finest level
 that keeps the answer small (15 minutes up to 3 days, hours up to a month, days up to 2 years,

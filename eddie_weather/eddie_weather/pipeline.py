@@ -999,18 +999,8 @@ def calibration_gaps(conn: Connection, places: catchment.Places, gauge: alzette.
     return sorted({str(d.year) for d in days[missing.to_numpy()]})
 
 
-def calibrate_gauge(conn: Connection, places: catchment.Places, gauge_id: int, observed_m3s: pd.Series,
-                    iterations: int = 1500, seed: int = 1, snow: bool = True) -> dict:
-    """Tune the river model for one gauge on CAMELS-LUX flow and the twin's own rain and
-    temperature, and store it.
-
-    2026-12-06: with the snow (CemaNeige, six parameters) unless ``snow`` is False. The scores
-    also hold a check of the model's soil store against the ERA5-Land soil moisture of the same
-    catchment (correlation of the daily values): the store is the model's own idea of how wet the
-    ground is, and should rise and fall with the measured-from-satellite reanalysis.
-
-    ``observed_m3s``: daily flow in m3/s, indexed by day (UTC+1 days, as CAMELS-LUX).
-    """
+def _tuning_inputs(conn: Connection, places: catchment.Places, gauge_id: int, observed_m3s: pd.Series) -> dict:
+    """The daily inputs, observed flow (mm/day) and periods a tuning of one gauge works on."""
     gauge = alzette.BY_ID[gauge_id]
     warm, cal, val = alzette.WARMUP, alzette.CALIBRATION, alzette.VALIDATION
     start = pd.Timestamp(warm[0]).tz_localize("UTC") - pd.Timedelta(hours=1)
@@ -1023,30 +1013,145 @@ def calibrate_gauge(conn: Connection, places: catchment.Places, gauge_id: int, o
         raise ValueError(f"{missing} days without rain or temperature for {gauge.name}: finish the backfill first")
     observed = hydro.m3s_to_mm_per_day(observed_m3s.reindex(days).to_numpy(dtype=float), gauge.area_km2)
     position = {d: i for i, d in enumerate(days)}
-    cal_days = slice(position[pd.Timestamp(cal[0])], position[pd.Timestamp(cal[1])] + 1)
-    val_days = slice(position[pd.Timestamp(val[0])], position[pd.Timestamp(val[1])] + 1)
+    return {"gauge": gauge, "days": days, "inputs": inputs, "observed": observed,
+            "cal_days": slice(position[pd.Timestamp(cal[0])], position[pd.Timestamp(cal[1])] + 1),
+            "val_days": slice(position[pd.Timestamp(val[0])], position[pd.Timestamp(val[1])] + 1),
+            "periods": {"warmup": warm, "calibration": cal, "validation": val}}
+
+
+def _simulate(params: dict, t: dict, snow: bool = True):
+    """The model run of ``params`` over a tuning's days: (flow mm/day, fill of the soil store)."""
+    rain, pet = t["inputs"]["rain"].to_numpy(), t["inputs"]["pet"].to_numpy()
+    if snow:
+        run = hydro.gr4j_snow([params[n] for n in hydro.SNOW_GR4J_NAMES], rain, t["inputs"]["temperature"].to_numpy(),
+                              pet, params["melt_threshold_mm"])
+        return run.flow, run.river.production_store / params["x1"]
+    run = hydro.gr4j([params[n] for n in hydro.PARAMETER_NAMES], rain, pet)
+    return run.flow, run.production_store / params["x1"]
+
+
+def _tune(t: dict, snow: bool, iterations: int, seed: int, objective: str) -> Tuple[hydro.Calibration, dict]:
+    """Tune on a tuning's inputs; the result and the scores stored with it."""
+    inputs = t["inputs"]
     if snow:
         result = hydro.calibrate_gr4j_snow(inputs["rain"].to_numpy(), inputs["temperature"].to_numpy(),
-                                           inputs["pet"].to_numpy(), observed, cal_days, val_days,
-                                           warmup_days=cal_days.start, iterations=iterations, seed=seed)
-        names = hydro.SNOW_GR4J_NAMES
-        run = hydro.gr4j_snow([result.params[n] for n in names], inputs["rain"].to_numpy(),
-                              inputs["temperature"].to_numpy(), inputs["pet"].to_numpy(),
-                              result.params["melt_threshold_mm"])
-        store = run.river.production_store
+                                           inputs["pet"].to_numpy(), t["observed"], t["cal_days"], t["val_days"],
+                                           warmup_days=t["cal_days"].start, iterations=iterations, seed=seed,
+                                           objective=objective)
     else:
-        result = hydro.calibrate_gr4j(inputs["rain"].to_numpy(), inputs["pet"].to_numpy(), observed,
-                                      cal_days, val_days, warmup_days=cal_days.start, iterations=iterations, seed=seed)
-        store = hydro.gr4j([result.params[n] for n in hydro.PARAMETER_NAMES], inputs["rain"].to_numpy(),
-                           inputs["pet"].to_numpy()).production_store
-    soil_check = _soil_check(store / result.params["x1"], inputs["soil_moisture"].to_numpy(), cal_days.start)
-    scores = {"model": "CemaNeigeGR4J" if snow else "GR4J", "calibration": result.calibration,
-              "validation": result.validation, "nse": {"calibration": result.nse_calibration,
-                                                       "validation": result.nse_validation},
-              "soil_check": soil_check,
-              "periods": {"warmup": warm, "calibration": cal, "validation": val}, "at_bound": result.at_bound}
+        result = hydro.calibrate_gr4j(inputs["rain"].to_numpy(), inputs["pet"].to_numpy(), t["observed"],
+                                      t["cal_days"], t["val_days"], warmup_days=t["cal_days"].start,
+                                      iterations=iterations, seed=seed, objective=objective)
+    flow, fill = _simulate(result.params, t, snow)
+    scores = {"model": "CemaNeigeGR4J" if snow else "GR4J", "objective": objective,
+              "calibration": result.calibration, "validation": result.validation,
+              "nse": {"calibration": result.nse_calibration, "validation": result.nse_validation},
+              "high_flow_nse": {"calibration": result.high_flow_nse_calibration,
+                                "validation": result.high_flow_nse_validation},
+              "soil_check": _soil_check(fill, inputs["soil_moisture"].to_numpy(), t["cal_days"].start),
+              "floods": flood_check(t, flow),
+              "periods": t["periods"], "at_bound": result.at_bound}
+    return result, scores
+
+
+def calibrate_gauge(conn: Connection, places: catchment.Places, gauge_id: int, observed_m3s: pd.Series,
+                    iterations: int = 1500, seed: int = 1, snow: bool = True, objective: str = "kge") -> dict:
+    """Tune the river model for one gauge on CAMELS-LUX flow and the twin's own rain and
+    temperature, and store it.
+
+    2026-12-06: with the snow (CemaNeige, six parameters) unless ``snow`` is False. The scores
+    also hold a check of the model's soil store against the ERA5-Land soil moisture of the same
+    catchment (correlation of the daily values): the store is the model's own idea of how wet the
+    ground is, and should rise and fall with the measured-from-satellite reanalysis.
+    2026-12-07: ``objective`` (hydro.OBJECTIVES), and the flood check of the validation years.
+
+    ``observed_m3s``: daily flow in m3/s, indexed by day (UTC+1 days, as CAMELS-LUX).
+    """
+    t = _tuning_inputs(conn, places, gauge_id, observed_m3s)
+    result, scores = _tune(t, snow, iterations, seed, objective)
     db.save_model(conn, gauge_id, result.params, scores)
-    return {"gauge": gauge.name, "params": result.params, **scores}
+    return {"gauge": t["gauge"].name, "params": result.params, **scores}
+
+
+FLOOD_WINDOW = ("2021-07-13", "2021-07-18")
+
+
+def flood_check(t: dict, flow_mm) -> dict:
+    """How the model does on the floods of the validation years (never used for tuning), in m3/s:
+    the high-flow NSE, each hydrological year's highest flow (Nov-Oct) against the measured one,
+    the July 2021 flood, and the summer low flows (Jul-Sep) - the price a flood tuning may pay."""
+    gauge, days, val = t["gauge"], t["days"], t["val_days"]
+    sim = pd.Series(hydro.mm_per_day_to_m3s(np.asarray(flow_mm, dtype=float), gauge.area_km2), index=days)[val]
+    obs = pd.Series(hydro.mm_per_day_to_m3s(np.asarray(t["observed"], dtype=float), gauge.area_km2), index=days)[val]
+    ok = obs.notna() & sim.notna()
+    sim, obs = sim[ok], obs[ok]
+    out = {"nse": round(hydro.nse(sim, obs), 3), "kge": round(hydro.kge(sim, obs)["kge"], 3),
+           "high_flow_nse": round(hydro.high_flow_nse(sim, obs), 3)}
+    year = (obs.index + pd.DateOffset(months=2)).year       # November starts the next hydrological year
+    peaks = []
+    for y in sorted(set(year)):
+        o, m = obs[year == y], sim[year == y]
+        if len(o) >= 300:
+            peaks.append({"year": int(y), "measured_m3s": round(float(o.max()), 1), "model_m3s": round(float(m.max()), 1)})
+    if peaks:
+        out["yearly_peaks"] = peaks
+        out["yearly_peak_ratio_median"] = round(float(np.median([p["model_m3s"] / p["measured_m3s"] for p in peaks])), 3)
+    o, m = obs.loc[FLOOD_WINDOW[0]:FLOOD_WINDOW[1]], sim.loc[FLOOD_WINDOW[0]:FLOOD_WINDOW[1]]
+    if len(o):
+        out["july_2021"] = {"measured_peak_m3s": round(float(o.max()), 1), "measured_day": f"{o.idxmax():%Y-%m-%d}",
+                            "model_peak_m3s": round(float(m.max()), 1), "model_day": f"{m.idxmax():%Y-%m-%d}",
+                            "ratio": round(float(m.max() / o.max()), 3)}
+    summer = obs.index.month.isin([7, 8, 9])
+    if summer.sum() > 30 and obs[summer].median() > 0:
+        out["summer_low_flow_ratio"] = round(float(sim[summer].median() / obs[summer].median()), 3)
+    return out
+
+
+def _verdict(in_use: dict, trial: dict) -> str:
+    """Whether the trial is the better model for a flood twin, in one sentence."""
+    def off(check, key):
+        value = check.get(key)
+        return abs(value - 1.0) if value is not None else None
+
+    peaks_better = (off(trial, "yearly_peak_ratio_median") or 9) < (off(in_use, "yearly_peak_ratio_median") or 9)
+    july_now, july_trial = (in_use.get("july_2021") or {}).get("ratio"), (trial.get("july_2021") or {}).get("ratio")
+    july_better = july_now is None or (july_trial is not None and abs(july_trial - 1) <= abs(july_now - 1))
+    ordinary_kept = trial["nse"] >= in_use["nse"] - 0.03 and trial["kge"] >= in_use["kge"] - 0.05
+    if peaks_better and july_better and ordinary_kept:
+        return "better for floods, ordinary days kept: worth using"
+    if (peaks_better or july_better) and not ordinary_kept:
+        return "better for floods, but ordinary days get worse (NSE or KGE of the test years drop): a trade-off"
+    return "not better for floods: keep the model in use"
+
+
+def try_flood_tuning(conn: Connection, places: catchment.Places, gauge_id: int, observed_m3s: pd.Series,
+                     iterations: int = 1500, seed: int = 1) -> dict:
+    """Tune the gauge again with the floods weighing more (objective "floods"), and keep it as a
+    trial next to the model in use, with both checked on the same test years. Nothing in use
+    changes: :func:`use_trial` switches to it."""
+    models = db.read_models(conn)
+    if gauge_id not in models:
+        raise ValueError(f"gauge {gauge_id} is not tuned yet: tune it first")
+    t = _tuning_inputs(conn, places, gauge_id, observed_m3s)
+    current = models[gauge_id]
+    snow = "ctg" in current["params"]
+    in_use = flood_check(t, _simulate(current["params"], t, snow)[0])
+    result, scores = _tune(t, snow, iterations, seed, "floods")
+    trial = scores["floods"]
+    comparison = {"gauge": t["gauge"].name, "in_use": {"objective": current["scores"].get("objective", "kge"), **in_use},
+                  "trial": {"objective": "floods", **trial}, "verdict": _verdict(in_use, trial)}
+    db.save_trial(conn, gauge_id, "floods", result.params, scores, comparison)
+    return comparison
+
+
+def use_trial(conn: Connection, gauge_id: int) -> str:
+    """Make the gauge's trial the model in use (its flow is then run again from the start)."""
+    trial = db.read_trials(conn).get(gauge_id)
+    if trial is None:
+        return "no trial"
+    db.save_model(conn, gauge_id, trial["params"], trial["scores"])
+    db.delete_trial(conn, gauge_id)
+    return f"now uses the {trial['objective']} tuning"
 
 
 def _soil_check(model_fill, era5_soil, first: int) -> dict:

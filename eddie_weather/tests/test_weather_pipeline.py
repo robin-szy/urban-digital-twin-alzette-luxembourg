@@ -331,3 +331,86 @@ def test_calibration_with_snow_checks_the_soil_store(conn, places, monkeypatch):
     assert result["calibration"]["kge"] > 0.9
     check = result["soil_check"]
     assert check["days"] > 0 and (check["correlation"] is None or -1 <= check["correlation"] <= 1)
+
+
+# --- 2026-12-07: tuning with the floods weighing more, as a trial ---------------------------
+
+def test_the_high_flow_score_punishes_low_floods():
+    rng = np.random.default_rng(5)
+    obs = np.exp(rng.normal(0.0, 1.0, 2000))
+    assert hydro.high_flow_nse(obs, obs) == pytest.approx(1.0)
+    low_peaks = np.where(obs > np.quantile(obs, 0.9), obs * 0.6, obs)
+    near_peaks = np.where(obs > np.quantile(obs, 0.9), obs * 0.9, obs)
+    assert hydro.high_flow_nse(low_peaks, obs) < hydro.high_flow_nse(near_peaks, obs) < 1.0
+    assert hydro.objective_score(low_peaks, obs, "floods") == pytest.approx(
+        0.5 * hydro.kge(low_peaks, obs)["kge"] + 0.5 * hydro.high_flow_nse(low_peaks, obs))
+    assert hydro.objective_score(low_peaks, obs, "kge") == pytest.approx(hydro.kge(low_peaks, obs)["kge"])
+    with pytest.raises(ValueError):
+        hydro.objective_score(obs, obs, "peaks")
+
+
+def _flood_years():
+    gauge = alzette.BY_ID[3]
+    days = pd.date_range("2015-11-01", "2021-10-31", freq="D")
+    base = 1.0 + 0.5 * np.sin(np.arange(len(days)) / 58.0)
+    obs = base.copy()
+    for peak in ("2016-06-02", "2018-01-05", "2019-12-22", "2021-07-15"):
+        obs[days.get_loc(pd.Timestamp(peak))] += 20.0
+    t = {"gauge": gauge, "days": days, "observed": obs, "val_days": slice(0, len(days))}
+    return t, base, obs
+
+
+def test_the_flood_check_reads_the_peaks_july_2021_and_the_low_flows():
+    t, base, obs = _flood_years()
+    model = np.where(obs > base + 1, base + 0.5 * (obs - base), base * 1.2)   # floods at half, low flows +20 %
+    check = pipeline.flood_check(t, model)
+    july = check["july_2021"]
+    assert july["measured_day"] == july["model_day"] == "2021-07-15"
+    assert 0.5 < july["ratio"] < 0.6
+    assert len(check["yearly_peaks"]) == 6 and 0.5 < check["yearly_peak_ratio_median"] < 0.95
+    assert check["summer_low_flow_ratio"] == pytest.approx(1.2, abs=0.05)
+    perfect = pipeline.flood_check(t, obs)
+    assert perfect["nse"] == 1.0 and perfect["high_flow_nse"] == 1.0 and perfect["july_2021"]["ratio"] == 1.0
+
+
+def test_the_verdict_weighs_floods_against_ordinary_days():
+    in_use = {"nse": 0.75, "kge": 0.80, "yearly_peak_ratio_median": 0.70, "july_2021": {"ratio": 0.58}}
+    better = {"nse": 0.74, "kge": 0.78, "yearly_peak_ratio_median": 0.85, "july_2021": {"ratio": 0.72}}
+    assert pipeline._verdict(in_use, better).startswith("better for floods, ordinary days kept")  # pylint: disable=protected-access
+    costly = dict(better, nse=0.65)
+    assert "trade-off" in pipeline._verdict(in_use, costly)  # pylint: disable=protected-access
+    worse = dict(in_use, yearly_peak_ratio_median=0.6, july_2021={"ratio": 0.5})
+    assert pipeline._verdict(in_use, worse).startswith("not better")  # pylint: disable=protected-access
+
+
+def test_a_flood_trial_changes_nothing_until_it_is_used(conn, places, monkeypatch):
+    monkeypatch.setattr(alzette, "WARMUP", ("2024-01-01", "2024-03-31"))
+    monkeypatch.setattr(alzette, "CALIBRATION", ("2024-04-01", "2024-08-31"))
+    monkeypatch.setattr(alzette, "VALIDATION", ("2024-09-01", "2024-10-31"))
+    pipeline.fetch_archive(conn, places, dt.date(2023, 12, 31), dt.date(2024, 11, 1), fetch=FakeOpenMeteo(), today=TODAY)
+    gauge = alzette.BY_ID[3]
+    inputs = pipeline.model_inputs(conn, places, gauge, pd.Timestamp("2023-12-31 23:00", tz="UTC"),
+                                   pd.Timestamp("2024-10-31 23:00", tz="UTC"))
+    days = pd.date_range("2024-01-01", "2024-10-31", freq="D")
+    inputs = inputs.reindex(days)
+    flow_mm = hydro.gr4j((300.0, -0.5, 70.0, 1.5), inputs["rain"].to_numpy(), inputs["pet"].to_numpy()).flow
+    observed = pd.Series(hydro.mm_per_day_to_m3s(flow_mm, gauge.area_km2), index=days)
+    with pytest.raises(ValueError):
+        pipeline.try_flood_tuning(conn, places, 3, observed, iterations=50)   # nothing tuned yet
+    tuned = pipeline.calibrate_gauge(conn, places, 3, observed, iterations=150)
+    assert tuned["objective"] == "kge" and "floods" in tuned and "high_flow_nse" in tuned
+    before = db.read_models(conn)[3]["params"]
+
+    comparison = pipeline.try_flood_tuning(conn, places, 3, observed, iterations=150)
+    assert comparison["in_use"]["objective"] == "kge" and comparison["trial"]["objective"] == "floods"
+    assert comparison["verdict"].split(":")[0] in ("better for floods, ordinary days kept",
+                                                   "better for floods, but ordinary days get worse (NSE or KGE of the test years drop)",
+                                                   "not better for floods")
+    assert db.read_models(conn)[3]["params"] == before          # the model in use is untouched
+    trial = db.read_trials(conn)[3]
+    assert trial["scores"]["objective"] == "floods" and trial["comparison"] == comparison
+
+    assert pipeline.use_trial(conn, 3) == "now uses the floods tuning"
+    model = db.read_models(conn)[3]
+    assert model["params"] == trial["params"] and model["state"] is None   # its flow runs again from the start
+    assert db.read_trials(conn) == {} and pipeline.use_trial(conn, 3) == "no trial"

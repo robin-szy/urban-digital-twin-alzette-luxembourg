@@ -435,3 +435,33 @@ def test_the_river_model_is_tuned_once_the_history_is_back(monkeypatch, tmp_path
     assert report["gauges"]["Livange"] == "waiting for the rain and temperature of 2011, 2012"
     schedule = [e for e in tasks.app.conf.beat_schedule.values() if e["task"] == "eddie_weather.tasks.calibrate_all"]
     assert len(schedule) == 1
+
+
+def test_flood_trials_start_for_tuned_gauges_and_show_in_the_status(client, monkeypatch, tmp_path):
+    # 2026-12-07: the flood tuning runs as a trial per tuned gauge; switching needs named gauges.
+    from eddie_weather import tasks  # pylint: disable=import-outside-toplevel
+
+    monkeypatch.setattr(tasks.setup_environment, "get_database", lambda: ENGINE)
+    folder = tmp_path / "timeseries" / "daily"
+    folder.mkdir(parents=True)
+    (folder / "CAMELS_LUX_hydromet_timeseries__daily_ID_05.csv").write_text("Date,Q\n")
+    monkeypatch.setattr(tasks, "CAMELS_FLOW_DIR", str(tmp_path))
+    with ENGINE.begin() as conn:
+        db.ensure_tables(conn)
+        db.save_model(conn, 5, {"x1": 300.0}, {"objective": "kge"})
+        db.save_trial(conn, 5, "floods", {"x1": 250.0}, {"objective": "floods"},
+                      {"gauge": "Mersch", "verdict": "better for floods, ordinary days kept: worth using"})
+    started = []
+    monkeypatch.setattr(tasks.flood_tuning, "delay", lambda gid, path, iterations: started.append(gid) or
+                        types.SimpleNamespace(id="t5"))
+    report = tasks.flood_tuning_all()
+    assert started == [5] and report["gauges"]["Mersch"] == "trial started (t5)"
+    assert report["gauges"]["Livange"] == "not tuned yet"
+    assert tasks.flood_tuning_all([3])["gauges"] == {"Luxembourg-Pfaffenthal": "not tuned yet"}
+    assert tasks.use_flood_tuning([])["status"] == "error"
+    status = client.get("/weather/status").get_json()
+    assert status["trials"]["5"]["comparison"]["verdict"].startswith("better for floods")
+    with ENGINE.begin() as conn:
+        db.delete_trial(conn, 5)
+        conn.execute(db.models_table.delete())
+

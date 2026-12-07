@@ -29,7 +29,7 @@ def engine():
     with eng.connect() as conn:
         for table in ("weather_values", "weather_places", "weather_models", "weather_jobs",
                       "weather_station_values", "weather_station_sites", "weather_grid_values",
-                      "weather_grid_cells", "weather_areas", "weather_area_parts", "weather_climate", "weather_ratings",
+                      "weather_grid_cells", "weather_areas", "weather_area_parts", "weather_climate", "weather_ratings", "weather_model_trials",
                       "water_level_history", "aoi_current", "reach_cache"):
             conn.execute(sa.text(f"DROP TABLE IF EXISTS {table} CASCADE"))
     yield eng
