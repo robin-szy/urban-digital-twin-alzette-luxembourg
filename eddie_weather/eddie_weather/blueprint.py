@@ -11,18 +11,20 @@ POST /weather/map/day                draw the map of measured rain of a day ({"d
 GET  /weather/rain-area.json         where the rain is shown: the current area of interest (Robin's AOI)
 GET  /weather/climate.json           the climate around 2050: change of rain, temperature, heavy days per season
 GET  /weather/ground.json            the ground in one line: soil wetter/drier than usual, snow, air (?day=)
+GET  /weather/river.json             water level per gauge: measured, river model, highest ahead (?day=)
 GET  /weather/map/cells.json?start=&end=  that map as numbers (1 km cells, wet cells' mm per hour), or ?latest=3
 GET  /weather/terria/rain/<date>.json a Terria init file showing that day's rain (the map and the sub-catchments)
 GET  /weather/wms/<date>/capabilities.xml  GeoServer's capabilities of the weather layers, time narrowed to that day
 GET  /weather/wms/period/capabilities.xml?start=&end=  the same, narrowed to the hours [start, end) (UTC)
 GET  /weather/wms/latest/capabilities.xml  the same without time: the layers as they are now (newest hour)
-POST /weather/run/<step>             start a step now (setup, backfill, catch_up, forecast, stations, flow, calibrate, publish)
+POST /weather/run/<step>             start a step now (setup, backfill, catch_up, forecast, stations, flow, calibrate, ratings, publish)
 
 The variables: ``rain_best`` is the twin's rain (measured where the stations cover an area,
 else ERA5, else the forecast; every value says which), the default. ``rain`` is the model rain
 alone (what the river model uses), ``rain_measured`` the stations alone, ``station_coverage``
 the share of each area the stations cover, ``temperature``, ``soil_moisture`` (water in the
-top metre of soil, mm, ERA5-Land, about 5 days behind) and ``flow``.
+top metre of soil, mm, ERA5-Land, about 5 days behind), ``flow`` and ``river_level`` (the river
+model's daily level at a gauge's level station, cm, through its rating curve).
 
 Answers are small (a few thousand values at most) and carry cache headers: values of the
 last days change, older final values do not.
@@ -37,7 +39,8 @@ from flask import Blueprint, jsonify, request
 
 blueprint = Blueprint("eddie_weather", __name__)
 
-VARIABLES = ("rain_best", "rain", "rain_measured", "station_coverage", "temperature", "soil_moisture", "flow")
+VARIABLES = ("rain_best", "rain", "rain_measured", "station_coverage", "temperature", "soil_moisture", "flow",
+             "river_level")
 LEVELS = ("auto", "15min", "hour", "day", "month", "season", "year")
 
 
@@ -652,6 +655,28 @@ def ground_route():
     return response
 
 
+@blueprint.route("/weather/river.json", methods=["GET"])
+def river_route():
+    """Water level per gauge (Lagloire, 2026-12-07): the measured daily mean level of ``day``
+    (YYYY-MM-DD, Luxembourg day, default today; the AGE readings), the river model's daily level
+    through the gauge's rating curve, the highest level the model expects in the following days,
+    the alert levels and how far the curve can be trusted; and a one-line summary."""
+    import datetime as dt  # pylint: disable=import-outside-toplevel
+
+    from eddie_weather import db, ground, pipeline  # pylint: disable=import-outside-toplevel
+
+    try:
+        day = dt.date.fromisoformat(request.args.get("day") or pd.Timestamp.now(tz=ground.LOCAL).date().isoformat())
+    except ValueError:
+        return _error("day must be YYYY-MM-DD")
+    with _engine().begin() as conn:
+        db.ensure_tables(conn)
+        answer = pipeline.river(conn, day)
+    response = jsonify(answer)
+    response.headers["Cache-Control"] = "max-age=300"
+    return response
+
+
 @blueprint.route("/weather/climate.json", methods=["GET"])
 def climate_route():
     """The climate around 2050 (2026-12-03): per season, the change of rain (%), temperature
@@ -683,6 +708,10 @@ def status():
             "models": {str(k): {"params": m["params"], "scores": m["scores"],
                                 "calibrated_at": str(m["calibrated_at"]), "state_day": str(m["state_day"])}
                        for k, m in models.items()},
+            # 2026-12-07: the rating curves (flow <-> water level) and their checks.
+            "ratings": {str(k): {"station": r["station_name"], "trust": r["trust"], "curve": r["curve"],
+                                 "scores": r["scores"], "fitted_at": str(r["fitted_at"])}
+                        for k, r in db.read_ratings(conn).items()},
         }
     response = jsonify(answer)
     response.headers["Cache-Control"] = "no-store"
@@ -704,6 +733,7 @@ def run(step: str):
         "publish": tasks.publish_layers.delay,
         "climate": tasks.update_climate.delay,
         "stations": lambda: tasks.update_stations.delay(payload.get("mode", "auto")),
+        "ratings": lambda: tasks.fit_ratings.delay(bool(payload.get("force", False))),
         "calibrate_all": lambda: tasks.calibrate_all.delay(bool(payload.get("force", False)),
                                                            int(payload.get("iterations", 1500))),
         "calibrate": lambda: tasks.calibrate.delay(int(payload["gauge_id"]), payload["flow_csv"],

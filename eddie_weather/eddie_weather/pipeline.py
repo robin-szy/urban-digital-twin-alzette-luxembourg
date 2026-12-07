@@ -26,14 +26,15 @@ from shapely.geometry import mapping, shape
 from shapely.geometry.base import BaseGeometry
 from sqlalchemy.engine import Connection
 
-from eddie_weather import alzette, catchment, db, hydro, sources, stations
+from eddie_weather import alzette, catchment, db, hydro, rating, sources, stations
 
 log = logging.getLogger(__name__)
 
 UNITS = {"rain": "mm", "temperature": "degC", "flow": "m3/s", "rain_measured": "mm", "rain_best": "mm",
-         "station_coverage": "share", "soil_moisture": "mm", "snow_pack": "mm", "model_soil": "share"}
+         "station_coverage": "share", "soil_moisture": "mm", "snow_pack": "mm", "model_soil": "share",
+         "river_level": "cm"}
 HOW = {"rain": "sum", "temperature": "mean", "rain_measured": "sum", "rain_best": "sum", "station_coverage": "mean",
-       "soil_moisture": "mean", "snow_pack": "mean", "model_soil": "mean"}
+       "soil_moisture": "mean", "snow_pack": "mean", "model_soil": "mean", "river_level": "mean"}
 
 # What each stored series is (the API and the map say it with every value):
 #   rain           - model rain: ERA5 (final) or ICON (provisional); what the river model uses
@@ -58,6 +59,8 @@ ROLLUP_LEVELS = ("day", "month", "season", "year")
 KEEP_15MIN_DAYS = 7
 FLOW_SOURCE = "GR4J (tuned on CAMELS-LUX) on ERA5 rain"
 FLOW_SOURCE_PROVISIONAL = "GR4J on ICON forecast"
+# 2026-12-07: the model's flow turned into a water level at the gauge's level station.
+LEVEL_SOURCE = "river model flow through the rating curve (CAMELS-LUX flow x AGE levels)"
 # 2026-12-06: with the snow (CemaNeige) the model's other daily outputs are kept too, per gauge
 # catchment: the snow on the ground and how full the model's soil store is. Not shown on the map:
 # they explain the flow and feed the "wetter / drier than usual" line.
@@ -1066,6 +1069,191 @@ def camels_flow_file(directory: str, gauge_id: int) -> str:
     raise FileNotFoundError(f"no {name} under {directory}")
 
 
+# --- the water level (Lagloire, 2026-12-07) ------------------------------------------------
+
+def level_readings(conn: Connection, station_id: int, start=None, end=None) -> pd.Series:
+    """Measured water levels (cm) of an AGE station from ``water_level_history`` (the gauge
+    collector's table, read only), indexed by the station clock (UTC+1, stored with a UTC label:
+    the label is dropped, the clock kept). Empty if the table is not there."""
+    empty = pd.Series(dtype=float, index=pd.DatetimeIndex([]), name="level_cm")
+    if not sa.inspect(conn).has_table("water_level_history"):
+        return empty
+    query = "SELECT datetime, water_level_cm FROM water_level_history WHERE station_id = :s"
+    params = {"s": int(station_id)}
+    if start is not None:
+        query += " AND datetime >= :start"
+        params["start"] = db._utc(start)  # pylint: disable=protected-access
+    if end is not None:
+        query += " AND datetime < :end"
+        params["end"] = db._utc(end)  # pylint: disable=protected-access
+    rows = conn.execute(sa.text(query + " ORDER BY datetime"), params).all()
+    if not rows:
+        return empty
+    times = pd.to_datetime([r[0] for r in rows], utc=True).tz_localize(None)
+    return pd.Series([float(r[1]) for r in rows], index=times, name="level_cm").sort_index()
+
+
+def measured_daily_levels(readings_cm: pd.Series, min_readings: int = 90) -> pd.Series:
+    """Daily mean level (cm) per station-clock day (UTC+1, like the model days), cleaned; days
+    with fewer than ``min_readings`` of the 96 readings are left out."""
+    kept = rating.clean_levels(readings_cm)
+    if kept.empty:
+        return pd.Series(dtype=float)
+    grouped = kept.groupby(kept.index.normalize())
+    mean, count = grouped.mean(), grouped.count()
+    return mean[count >= min_readings]
+
+
+def fit_ratings(conn: Connection, camels_dir: str, gauge_ids: Optional[Sequence[int]] = None,
+                force: bool = False) -> dict:
+    """Fit the rating curve of each gauge (15-minute CAMELS-LUX flow x AGE levels), store it, then
+    turn the model's stored flow into levels and compare them with the measured ones."""
+    stored = db.read_ratings(conn)
+    report = {}
+    for gauge_id in gauge_ids or list(rating.STATIONS):
+        station = rating.STATIONS[gauge_id]
+        if gauge_id in stored and not force:
+            report[gauge_id] = "fitted already"
+            continue
+        levels = level_readings(conn, station.station_id, rating.FIT_START, rating.FIT_END)
+        if levels.empty:
+            report[gauge_id] = f"no water levels stored for {station.name}"
+            continue
+        try:
+            flow = rating.read_camels_15min(rating.camels_15min_file(camels_dir, gauge_id))
+            result = rating.fit(levels, flow, station.same_place)
+        except (FileNotFoundError, ValueError) as error:
+            report[gauge_id] = str(error)
+            continue
+        scores = {"kind": result["kind"], **result["scores"], "one_part": result["one_part_scores"]}
+        db.save_rating(conn, gauge_id, station.station_id, station.name, result["curve"], scores, result["trust"])
+        report[gauge_id] = {"station": station.name, "kind": result["kind"], "trust": result["trust"],
+                            "july_2021_peak_error_cm": (result["scores"].get("july_2021_peak") or {}).get("error_cm")}
+    rebuilt = rebuild_levels(conn, [g for g, r in report.items() if isinstance(r, dict)])
+    return {"gauges": report, "levels": rebuilt}
+
+
+def rebuild_levels(conn: Connection, gauge_ids: Sequence[int]) -> dict:
+    """Turn all the stored model flow of these gauges into levels (after a new curve), then check
+    them against the measured daily levels."""
+    ratings = db.read_ratings(conn)
+    report = {}
+    for gauge_id in gauge_ids:
+        row = ratings.get(gauge_id)
+        if row is None:
+            continue
+        gauge = alzette.BY_ID[gauge_id]
+        flow = db.read_values(conn, [gauge.catchment_id], "flow", "day",
+                              pd.Timestamp("1900-01-01", tz="UTC"), pd.Timestamp("2100-01-01", tz="UTC"))
+        written = 0
+        for quality, part in flow.groupby("quality"):
+            times = pd.DatetimeIndex(pd.to_datetime(part["time_utc"], utc=True))
+            written += _write_level(conn, gauge, times, part["value"].to_numpy(dtype=float), row, quality)
+        check = level_check(conn, gauge_id, row)
+        db.update_rating_scores(conn, gauge_id, dict(row["scores"], model_vs_measured=check))
+        report[gauge_id] = {"rows": written, "check": check}
+    return report
+
+
+def level_check(conn: Connection, gauge_id: int, rating_row: dict) -> dict:
+    """The model's daily levels against the measured daily mean levels: all common days, and the
+    July 2021 flood day by day. Two errors add up here: the river model's and the curve's."""
+    gauge = alzette.BY_ID[gauge_id]
+    model = db.read_values(conn, [gauge.catchment_id], "river_level", "day",
+                           pd.Timestamp("2017-12-01", tz="UTC"), pd.Timestamp("2100-01-01", tz="UTC"))
+    model = model[model["quality"] != db.PROVISIONAL]
+    if model.empty:
+        return {"days": 0, "note": "no model levels yet (the river model has not run over 2017 or later)"}
+    # A model day starts at 23:00 UTC the day before (00:00 UTC+1): its station-clock day.
+    days = (pd.to_datetime(model["time_utc"], utc=True) + pd.Timedelta(hours=1)).dt.tz_localize(None).dt.normalize()
+    modelled = pd.Series(model["value"].to_numpy(dtype=float), index=pd.DatetimeIndex(days))
+    measured = measured_daily_levels(level_readings(conn, rating_row["station_id"], "2017-12-01"))
+    both = pd.concat([measured.rename("measured"), modelled.rename("model")], axis=1, join="inner").dropna()
+    if len(both) < 30:
+        return {"days": int(len(both)), "note": "too few days with both a measured and a model level"}
+    err = both["model"] - both["measured"]
+    nse = 1.0 - float(np.sum(err ** 2)) / float(np.sum((both["measured"] - both["measured"].mean()) ** 2))
+    out = {"days": int(len(both)), "from": f"{both.index[0]:%Y-%m-%d}", "to": f"{both.index[-1]:%Y-%m-%d}",
+           "median_abs_error_cm": round(float(np.median(np.abs(err))), 1),
+           "median_bias_cm": round(float(np.median(err)), 1), "nse": round(nse, 3),
+           "correlation": round(float(np.corrcoef(both["model"], both["measured"])[0, 1]), 3)}
+    flood = both.loc[rating.FLOOD[0]:rating.FLOOD[1]]
+    if not flood.empty:
+        out["july_2021"] = [{"day": f"{d:%Y-%m-%d}", "measured_cm": round(float(r.measured)),
+                             "model_cm": round(float(r.model))} for d, r in flood.iterrows()]
+    return out
+
+
+def river(conn: Connection, day: dt.date, horizon_days: int = 7) -> dict:
+    """Per gauge with a rating curve: the measured and modelled level of ``day`` (station-clock
+    day), the highest modelled level of the following days (forecast), the station's alert levels,
+    and how far its curve can be trusted."""
+    ratings = db.read_ratings(conn)
+    gauges = []
+    for gauge_id, row in sorted(ratings.items()):
+        gauge = alzette.BY_ID[gauge_id]
+        start = pd.Timestamp(day) - pd.Timedelta(hours=1)           # 00:00 UTC+1, in UTC
+        end = start + pd.Timedelta(days=horizon_days + 1)
+        stored = db.read_values(conn, [gauge.catchment_id], "river_level", "day",
+                                start.tz_localize("UTC"), end.tz_localize("UTC"))
+        values = {(pd.Timestamp(t).tz_convert("UTC") + pd.Timedelta(hours=1)).date(): (float(v), q)
+                  for t, v, q in zip(stored["time_utc"], stored["value"], stored["quality"])}
+        readings = level_readings(conn, row["station_id"], pd.Timestamp(day) - pd.Timedelta(days=1),
+                                  pd.Timestamp(day) + pd.Timedelta(days=1))
+        readings = readings[(readings.index >= pd.Timestamp(day)) & (readings.index < pd.Timestamp(day) + pd.Timedelta(days=1))]
+        readings = rating.clean_levels(readings)
+        entry = {"gauge_id": gauge_id, "gauge": gauge.name, "station": row["station_name"], "trust": row["trust"],
+                 "measured_cm": round(float(readings.mean()), 1) if len(readings) else None,
+                 "measured_readings": int(len(readings)),
+                 "latest_reading": ({"time": f"{readings.index[-1]:%Y-%m-%d %H:%M}", "cm": round(float(readings.iloc[-1]), 1)}
+                                    if len(readings) else None),
+                 "model_cm": round(values[day][0], 1) if day in values else None,
+                 "model_quality": values[day][1] if day in values else None}
+        ahead = {d: v for d, (v, _) in values.items() if d > day}
+        if ahead:
+            top = max(ahead, key=ahead.get)
+            entry["highest_ahead"] = {"day": top.isoformat(), "cm": round(ahead[top], 1)}
+        entry["alert_levels_cm"] = _alert_levels(conn, row["station_id"])
+        gauges.append(entry)
+    return {"day": day.isoformat(), "gauges": gauges, "text": describe_river(gauges)}
+
+
+def _alert_levels(conn: Connection, station_id: int) -> Optional[List[float]]:
+    if not sa.inspect(conn).has_table("water_level_history"):
+        return None
+    row = conn.execute(sa.text(
+        "SELECT alert_level_1_cm, alert_level_2_cm FROM water_level_history WHERE station_id = :s "
+        "AND alert_level_1_cm IS NOT NULL ORDER BY datetime DESC LIMIT 1"), {"s": int(station_id)}).first()
+    return [float(row[0]), float(row[1])] if row is not None and row[1] is not None else None
+
+
+def describe_river(gauges: Sequence[dict]) -> str:
+    """One line: measured and model level at the stations whose curve is good, and the highest
+    level the model expects in the coming days."""
+    parts = []
+    for g in gauges:
+        if g["trust"] != "good":
+            continue
+        bits = []
+        if g["measured_cm"] is not None:
+            bits.append(f"measured {g['measured_cm'] / 100:.2f} m")
+        if g["model_cm"] is not None:
+            bits.append(f"model {g['model_cm'] / 100:.2f} m")
+        if g.get("highest_ahead"):
+            day = dt.date.fromisoformat(g["highest_ahead"]["day"])
+            bits.append(f"highest ahead {g['highest_ahead']['cm'] / 100:.2f} m on {day:%a %d/%m}")
+        alert = g.get("alert_levels_cm")
+        top = max([v for v in (g["measured_cm"], g["model_cm"], (g.get("highest_ahead") or {}).get("cm")) if v is not None],
+                  default=None)
+        if alert and top is not None and top >= alert[0]:
+            bits.append("above the first alert level" if top < alert[1] else "above the second alert level")
+        if bits:
+            parts.append(f"{g['station']}: " + ", ".join(bits))
+    if not parts:
+        return ""
+    return "River (daily mean levels): " + "; ".join(parts) + "."
+
+
 def update_flow(conn: Connection, places: catchment.Places, gauge_ids: Optional[Sequence[int]] = None,
                 horizon_days: int = 7, today: Optional[dt.date] = None) -> dict:
     """Run each tuned gauge forward: final days from its saved state, then the provisional ones.
@@ -1075,6 +1263,7 @@ def update_flow(conn: Connection, places: catchment.Places, gauge_ids: Optional[
     """
     today = today or dt.datetime.now(dt.timezone.utc).date()
     models = db.read_models(conn)
+    ratings = db.read_ratings(conn)
     report = {}
     for gauge_id in gauge_ids or [g.camels_id for g in alzette.GAUGES]:
         model = models.get(gauge_id)
@@ -1120,7 +1309,7 @@ def update_flow(conn: Connection, places: catchment.Places, gauge_ids: Optional[
         if n_final:
             part = inputs.iloc[:n_final]
             run, snow_run = run_model(part, state, snow_state)
-            written += _write_flow(conn, gauge, part.index, run.flow, db.FINAL)
+            written += _write_flow(conn, gauge, part.index, run.flow, db.FINAL, ratings.get(gauge_id))
             written += _write_model_state(conn, gauge, part.index, run, snow_run, params[0], db.FINAL)
             saved = {"gr4j": run.state.to_dict()}
             if snow_run is not None:
@@ -1131,7 +1320,7 @@ def update_flow(conn: Connection, places: catchment.Places, gauge_ids: Optional[
         if n_final < len(inputs):
             rest = inputs.iloc[n_final:]
             run, snow_run = run_model(rest, state, snow_state)
-            written += _write_flow(conn, gauge, rest.index, run.flow, db.PROVISIONAL)
+            written += _write_flow(conn, gauge, rest.index, run.flow, db.PROVISIONAL, ratings.get(gauge_id))
             written += _write_model_state(conn, gauge, rest.index, run, snow_run, params[0], db.PROVISIONAL)
         report[gauge_id] = {"final_days": n_final, "provisional_days": len(inputs) - n_final, "rows": written}
     return report
@@ -1149,13 +1338,26 @@ def _write_model_state(conn: Connection, gauge: alzette.Gauge, days: pd.Datetime
     return written
 
 
-def _write_flow(conn: Connection, gauge: alzette.Gauge, days: pd.DatetimeIndex, flow_mm, quality: str) -> int:
+def _write_flow(conn: Connection, gauge: alzette.Gauge, days: pd.DatetimeIndex, flow_mm, quality: str,
+                rating_row: Optional[dict] = None) -> int:
     # A model day runs from 00:00 UTC+1, that is 23:00 UTC the day before.
     times = days.tz_localize("UTC") - pd.Timedelta(hours=1)
-    frame = pd.DataFrame({gauge.catchment_id: hydro.mm_per_day_to_m3s(np.asarray(flow_mm), gauge.area_km2)},
-                         index=times)
+    m3s = hydro.mm_per_day_to_m3s(np.asarray(flow_mm), gauge.area_km2)
+    frame = pd.DataFrame({gauge.catchment_id: m3s}, index=times)
     source = FLOW_SOURCE if quality == db.FINAL else FLOW_SOURCE_PROVISIONAL
-    return db.write_values(conn, frame, "flow", "day", UNITS["flow"], quality, source)
+    written = db.write_values(conn, frame, "flow", "day", UNITS["flow"], quality, source)
+    if rating_row is not None:
+        written += _write_level(conn, gauge, times, m3s, rating_row, quality)
+    return written
+
+
+def _write_level(conn: Connection, gauge: alzette.Gauge, times: pd.DatetimeIndex, m3s, rating_row: dict,
+                 quality) -> int:
+    """The model's daily level (cm) at the gauge's level station, from its daily flow."""
+    level = 100.0 * rating.level_of_flow(rating_row["curve"], np.asarray(m3s, dtype=float))
+    frame = pd.DataFrame({gauge.catchment_id: level}, index=times)
+    return db.write_values(conn, frame, "river_level", "day", UNITS["river_level"], quality, LEVEL_SOURCE,
+                           overwrite=True)
 
 
 # --- reading for the map ------------------------------------------------------------------

@@ -27,6 +27,7 @@ Every value says what it is, so the map can say it too.
 | `flow` | River flow at a gauge (GR4J), m³/s. |
 | `snow_pack` | Snow on the ground over a gauge's catchment, mm of water (CemaNeige, with the river model; 2026-12-06). |
 | `model_soil` | How full the river model's soil store is (share of its capacity, 0–1), per gauge (2026-12-06). |
+| `river_level` | The river model's daily water level at a gauge's level station, cm above the gauge zero: its `flow` through the gauge's rating curve (2026-12-07, see "The water level"). |
 
 **Quality**, ranked: `measured` > `final` > `provisional`. A stored value is replaced only by one
 of the same or a better rank. A total (day to year) takes the lowest quality of its hours, and is
@@ -199,6 +200,48 @@ And **one line** in the Rain panel, under the rain (`GET /weather/ground.json?da
   precipitation and temperature since 1 September, named an estimate.
 * Air: the area's mean, lowest and highest hourly temperature that day.
 
+## The water level: rating curves (2026-12-07)
+
+The river model gives flow (m³/s); people, the flood services and the twin's water surface read a
+water level. A **rating curve** links them at a gauge. It is fitted (`rating.py`) on the
+15-minute pairs of **measured flow** (CAMELS-LUX, 15-minute files) and **measured level** (the AGE
+readings the gauge collector stores in `water_level_history`, read only), both on the UTC+1
+clock, 14 December 2017 to 31 October 2021: about 134,000 pairs per gauge.
+
+* **Cleaning** of the levels first: readings at or below zero, readings far above anything else
+  (a 6,552 cm reading at Pfaffenthal on 2026-06-15) and one-step spikes that come straight back
+  (25 at Livange, e.g. −281 cm on 2018-03-02) are left out.
+* **Two parts**: Q = a (h − h0)^b up to a break level hb, then a second exponent above it
+  (continuous). One curve fitted mostly on ordinary days overshot the July 2021 peaks: used
+  backwards (flow → level, as the twin does) it put the peak at Pfaffenthal 79 cm too low and at
+  Ettelbrück 109 cm too low; the two-part curve 6 cm and 39 cm.
+* **Scores** are level errors in cm (all readings, highest 1 % of flows, July 2021 peak), and the
+  curve's **trust**: `good`, `approximate` (another place, or weaker at the top) or
+  `not for floods`. First fit on the twin (2026-12-07), two parts at every gauge:
+
+| Gauge | Level station | Median error | Top 1 % | July 2021 peak | Trust |
+|---|---|---|---|---|---|
+| 1 Livange | Livange | 3.5 cm | +1.1 cm | +255 cm | not for floods |
+| 2 Hesperange | Hesperange | 0.6 cm | +0.8 cm | +53 cm | good |
+| 3 Luxembourg | Pfaffenthal | 0.7 cm | +0.6 cm | +6 cm | good |
+| 4 Hunsdorf | Steinsel (upstream: LIST's Hunsdorf station publishes no level) | 2.8 cm | +5.1 cm | −47 cm | approximate |
+| 5 Mersch | Mersch | 0.4 cm | −1.2 cm | +3 cm | good |
+| 6 Ettelbrück | Ettelbrück | 1.0 cm | +3.1 cm | −39 cm | good |
+
+* **The model's level**: each flow run also writes `river_level` (the daily flow through the
+  curve, with the flow's quality: final, or provisional for the forecast days). After a new curve,
+  all the stored flow is turned into levels and **checked against the measured daily mean
+  levels** (`model_vs_measured` in the curve's scores, shown under `ratings` in `GET /weather/status`
+  and in the `fit_ratings` task's answer): two errors add up there, the river model's and the curve's.
+* **`GET /weather/river.json?day=`**: per gauge, the measured daily mean level and latest reading,
+  the model's level, the highest level the model expects in the next 7 days, the alert levels and
+  the trust; and one line with the gauges whose curve is `good`.
+
+Limits: the curves come from 2017–2021; a river bed that changes later shifts them (the
+year-by-year ratio is printed with the scores: steady at Pfaffenthal, Mersch and Ettelbrück, a
+slow drift of about 2 % a year at Hesperange). Daily levels hide the hours of a flash flood. The
+July 2021 peak is one event: the errors there are the honest test, not a statistic.
+
 ## The area of interest (Robin's AOI module)
 
 * `GET /weather/aoi` reads the current reach from the AOI module's tables (read only) and gives
@@ -236,6 +279,7 @@ A sub-catchment is whole: for a short reach it is larger than the land near the 
 | `geoserver.py` | The map layers in GeoServer (and their versions cut to the AOI): time dimension and colours, from the code |
 | `hydro.py` | GR4J, CemaNeige snow, Oudin evaporation, KGE and NSE, DDS calibration |
 | `ground.py` | The ground in one line: soil against the usual, snow, air (2026-12-06) |
+| `rating.py` | Rating curves flow <-> water level, cleaning of the levels, their scores (2026-12-07) |
 | `alzette.py` | The six gauges, their order, the model periods |
 | `camels.py`, `check_camels.py` | Reading CAMELS-LUX; quick model check on CAMELS-LUX alone |
 | `db.py` | The tables, every read and write, the quality ranks |
@@ -250,6 +294,7 @@ A sub-catchment is whole: for a short reach it is larger than the land near the 
 * `weather_values`: place, variable, level (`15min` … `year`), time (UTC, start), value, unit, quality, source, complete.
 * `weather_station_sites`, `weather_station_values`: the stations and their hourly rain (UTC, start of hour, plus the source's own label).
 * `weather_models`: the tuned GR4J of each gauge, its scores and saved state.
+* `weather_ratings`: the rating curve of each gauge, its level station, scores (with the model's levels against the measured ones) and trust (2026-12-07). `water_level_history` (the gauge collector's) is only read.
 * `weather_grid_cells`, `weather_grid_values`: the 1 km cells (with a `geometry` column) and the map's hourly rain per cell.
 * `weather_jobs`: the backfill log, so a restart resumes where it stopped; also the days asked for on the map.
 * `weather_areas`, `weather_area_parts`: the areas of interest the rain is shown for, cut into the cells and sub-catchments they cover (with a `geometry` column), one set per area key.
@@ -262,8 +307,9 @@ A sub-catchment is whole: for a short reach it is larger than the land near the 
 |---|---|---|
 | every 15 minutes (:05, :20, :35, :50) | `update_stations` (live) | the newest measured hour, then the measured and the twin's rain; asked four times an hour, as the live service gives only the newest hour and the archive is about a day behind (each value is still one hour of rain) |
 | every hour at :20 | `update_forecast` | ICON from a week ago to a week ahead (provisional) |
-| every hour at :35 | `update_flow` | GR4J of the tuned gauges |
+| every hour at :35 | `update_flow` | GR4J of the tuned gauges, and their water level where a rating curve exists |
 | daily 05:10 | `calibrate_all` | tunes each gauge (GR4J with snow) once the history 2002–2021 is stored; until then reports the missing years |
+| daily 05:40 | `fit_ratings` | rating curves of the gauges without one, then all the model flow turned into levels and checked; afterwards only "fitted already" |
 | every hour at :45 | `backfill` | one more year of reanalysis, then one year of soil moisture for the years fetched before it was added (newest first), while the day's budget allows |
 | every day at 06:50 | `update_stations` (recent) | last 3 days, for corrections and gaps |
 | every day at 07:10 | `catch_up` | reanalysis from the last final hour to the newest day |
@@ -289,13 +335,14 @@ fetched before it was added costs about 800 calls a year (ERA5-Land only). The s
 | `GET /weather/aoi[?start=…&end=…]` | the current reach, its local and upstream watersheds, their rain |
 | `GET /weather/stations` | the stations, their latest hour and last 24 h |
 | `GET /weather/quality[?start=…&end=…]` | model against measured rain per area: hours, days, totals, bias, hourly and daily correlation, wet/dry agreement (default: last 90 days) |
-| `GET /weather/status` | what is stored, the backfill log, the stations, the model scores |
+| `GET /weather/status` | what is stored, the backfill log, the stations, the model scores, the rating curves |
 | `POST /weather/map/day` with `{"date": "YYYY-MM-DD"}` | draws that Luxembourg day's map of measured rain if missing: `ready`, `cached`, or `no_data` (404) |
 | `GET /weather/rain-area.json` | where the rain is shown: the current area of interest (label, km², key, CQL filter, cut layers) |
+| `GET /weather/river.json[?day=YYYY-MM-DD]` | water level per gauge: measured (daily mean, latest reading), the river model's, the highest ahead, alert levels, trust; one line |
 | `GET /weather/climate.json` | the climate around 2050: change of rain, temperature and heavy-rain days per season (median and range of 7 models) |
 | `GET /weather/map/cells.json?start=…&end=…` or `?latest=3` | the rain of each 1 km cell per hour (stations' map, or the model rain per sub-catchment for older hours), for the falling rain; `no_data` (404) when neither is stored |
 | `GET /weather/terria/rain/<date>.json` | Terria init file: that day's rain (sub-catchments, and the map when stations measured) |
-| `POST /weather/run/<setup\|backfill\|catch_up\|forecast\|stations\|flow\|calibrate\|publish>` | starts a step now |
+| `POST /weather/run/<setup\|backfill\|catch_up\|forecast\|stations\|flow\|calibrate\|calibrate_all\|ratings\|publish>` | starts a step now (`ratings` with `{"force": true}` refits every curve) |
 
 Dates without a zone (`2025-12-01`) are Luxembourg time. `level=auto` picks the finest level
 that keeps the answer small (15 minutes up to 3 days, hours up to a month, days up to 2 years,
@@ -344,7 +391,10 @@ create their tables.
   indicator of how wet the ground is compared with the usual.
 * The snow routine has one elevation layer (the basin lies between about 200 and 450 m) and
   splits rain and snow on the daily mean temperature only.
-* GR4J is a lumped model: one flow per gauge, no flooded areas.
+* GR4J is a lumped model: one flow per gauge, no flooded areas. Daily: on 15 July 2021 at
+  Pfaffenthal it gave 66 m³/s where 114 were measured (daily means): it turns too little of an
+  extreme rain into quick runoff, and does not follow the flood wave down the valley.
+* The model's water level adds the rating curve's error to the model's (see "The water level").
 * Provisional values change until better ones arrive.
 
 ## Planned extensions (decided 27 November 2026)

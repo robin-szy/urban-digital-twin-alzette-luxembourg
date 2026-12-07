@@ -184,6 +184,19 @@ climate_table = sa.Table(
     sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
 )
 
+# Rating curves, flow <-> water level per gauge (Lagloire, 2026-12-07; eddie_weather.rating).
+RATINGS = "weather_ratings"
+ratings_table = sa.Table(
+    RATINGS, metadata,
+    sa.Column("gauge_id", sa.Integer, primary_key=True),
+    sa.Column("station_id", sa.Integer, nullable=False),
+    sa.Column("station_name", sa.Text, nullable=False),
+    sa.Column("curve", sa.Text, nullable=False),    # JSON {"a", "b", "h0", "hb", "b2"} (m, m3/s)
+    sa.Column("scores", sa.Text, nullable=False),   # JSON: fit scores, then the model's levels against the measured ones
+    sa.Column("trust", sa.Text, nullable=False),    # good / approximate / not for floods
+    sa.Column("fitted_at", sa.DateTime(timezone=True), nullable=False),
+)
+
 # Shared settings (2026-11-30, kept for later use; the "rain_area" choice is gone since 2026-12-02).
 SETTINGS = "weather_settings"
 settings_table = sa.Table(
@@ -533,6 +546,31 @@ def read_models(conn: Connection) -> Dict[int, dict]:
         item["params"] = json.loads(item["params"])
         item["scores"] = json.loads(item["scores"])
         item["state"] = json.loads(item["state"]) if item["state"] else None
+        out[item["gauge_id"]] = item
+    return out
+
+
+def save_rating(conn: Connection, gauge_id: int, station_id: int, station_name: str, curve: dict,
+                scores: dict, trust: str) -> None:
+    stmt = _insert(conn)(ratings_table).values(gauge_id=gauge_id, station_id=station_id, station_name=station_name,
+                                               curve=json.dumps(curve), scores=json.dumps(scores), trust=trust,
+                                               fitted_at=_now())
+    stmt = stmt.on_conflict_do_update(index_elements=["gauge_id"], set_={
+        c: stmt.excluded[c] for c in ("station_id", "station_name", "curve", "scores", "trust", "fitted_at")})
+    conn.execute(stmt)
+
+
+def update_rating_scores(conn: Connection, gauge_id: int, scores: dict) -> None:
+    conn.execute(sa.update(ratings_table).where(ratings_table.c.gauge_id == gauge_id)
+                 .values(scores=json.dumps(scores)))
+
+
+def read_ratings(conn: Connection) -> Dict[int, dict]:
+    out = {}
+    for row in conn.execute(sa.select(ratings_table)).mappings():
+        item = dict(row)
+        item["curve"] = json.loads(item["curve"])
+        item["scores"] = json.loads(item["scores"])
         out[item["gauge_id"]] = item
     return out
 

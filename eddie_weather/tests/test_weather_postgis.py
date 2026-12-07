@@ -29,7 +29,8 @@ def engine():
     with eng.connect() as conn:
         for table in ("weather_values", "weather_places", "weather_models", "weather_jobs",
                       "weather_station_values", "weather_station_sites", "weather_grid_values",
-                      "weather_grid_cells", "weather_areas", "weather_area_parts", "weather_climate", "aoi_current", "reach_cache"):
+                      "weather_grid_cells", "weather_areas", "weather_area_parts", "weather_climate", "weather_ratings",
+                      "water_level_history", "aoi_current", "reach_cache"):
             conn.execute(sa.text(f"DROP TABLE IF EXISTS {table} CASCADE"))
     yield eng
     eng.dispose()
@@ -265,3 +266,43 @@ def test_the_climate_table_on_postgres(engine):
         assert db.write_climate(conn, months.assign(rain_mm=[90.0, 61.0])) == 2
         stored = db.read_climate(conn)
     assert len(stored) == 2 and list(stored["rain_mm"]) == [90.0, 61.0]
+
+
+def test_the_water_level_on_postgres(engine, tmp_path):
+    # 2026-12-07: the gauge collector's table (station clock stored with a UTC label), the rating
+    # curve fitted on it and on CAMELS-LUX, the model flow turned into levels, the river line.
+    import datetime as dt
+    import numpy as np
+    from eddie_weather import alzette, rating
+
+    curve = {"a": 14.0, "b": 1.77, "h0": -0.1, "hb": 1.5, "b2": 1.2}
+    times = pd.date_range("2021-01-01", "2021-10-31 23:45", freq="15min")
+    n = np.arange(len(times)) / 96.0
+    flood = 4.0 * np.exp(-((times - pd.Timestamp("2021-07-15 02:00")) / pd.Timedelta(hours=10)) ** 2)
+    h = 0.3 + 0.6 * np.sin(n / 30.0) ** 2 + np.asarray(flood)
+    q = rating.flow_of_level(curve, h)
+    pd.DataFrame({"Date": times.strftime("%Y-%m-%d %H:%M:%S"), "Q": q, "Qflag": 0}).to_csv(
+        tmp_path / "CAMELS_LUX_hydromet_timeseries_15min_ID_03.csv", index=False)
+    gauge = alzette.BY_ID[3]
+    with engine.begin() as conn:
+        db.ensure_tables(conn)
+        conn.execute(sa.text(
+            "CREATE TABLE water_level_history (station_id INTEGER NOT NULL, station_name TEXT, river_name TEXT, "
+            "datetime TIMESTAMPTZ NOT NULL, water_level_cm DOUBLE PRECISION NOT NULL, alert_level_1_cm DOUBLE PRECISION, "
+            "alert_level_2_cm DOUBLE PRECISION, PRIMARY KEY (station_id, datetime))"))
+        rows = [{"t": t.tz_localize("UTC").to_pydatetime(), "v": float(v) * 100.0} for t, v in zip(times, h)]
+        conn.execute(sa.text("INSERT INTO water_level_history (station_id, datetime, water_level_cm, alert_level_1_cm, "
+                             "alert_level_2_cm) VALUES (33, :t, :v, 220, 270)"), rows)
+        daily = pd.Series(q, index=times).groupby(times.normalize()).mean()
+        stamps = pd.DatetimeIndex(daily.index).tz_localize("UTC") - pd.Timedelta(hours=1)
+        db.write_values(conn, pd.DataFrame({gauge.catchment_id: daily.to_numpy()}, index=stamps),
+                        "flow", "day", "m3/s", db.FINAL, "test")
+        report = pipeline.fit_ratings(conn, str(tmp_path), gauge_ids=[3])
+        check = db.read_ratings(conn)[3]["scores"]["model_vs_measured"]
+        answer = pipeline.river(conn, dt.date(2021, 7, 15))
+    assert report["gauges"][3]["trust"] == "good"
+    assert check["days"] > 250 and check["median_abs_error_cm"] < 3
+    pfaffenthal = answer["gauges"][0]
+    assert pfaffenthal["measured_readings"] == 96 and pfaffenthal["measured_cm"] > 200
+    assert abs(pfaffenthal["model_cm"] - pfaffenthal["measured_cm"]) < 40
+    assert answer["text"].startswith("River (daily mean levels): Pfaffenthal: measured")

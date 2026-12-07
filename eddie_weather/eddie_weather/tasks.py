@@ -4,9 +4,10 @@ Schedule (UTC):
 
 * every hour at :10 - ASTA stations, latest hours (measured);
 * every hour at :20 - ICON forecast, last week to a week ahead (provisional);
-* every hour at :35 - river flow of the tuned gauges;
+* every hour at :35 - river flow of the tuned gauges, and their water level where a rating curve exists;
 * every hour at :45 - one year of the reanalysis backfill, then one year of soil moisture for
   the years fetched before it was added, while the daily budget allows;
+* every day at 05:40 - rating curves (flow <-> water level) of the gauges without one (2026-12-07);
 * every day at 06:50 - ASTA stations, last 3 days (corrections and gaps);
 * every day at 07:10 - reanalysis catch-up (final values replace provisional ones);
 * when a worker starts - catch-up, stations, the twin's rain of older years (once), forecast,
@@ -228,6 +229,20 @@ def calibrate(gauge_id: int, flow_csv: str, iterations: int = 1500) -> dict:
     return {"status": "success", **result}
 
 
+@app.task(name="eddie_weather.tasks.fit_ratings", soft_time_limit=900, time_limit=960)
+def fit_ratings(force: bool = False) -> dict:
+    """Fit the rating curves (flow <-> water level) of the gauges that have none yet (all with
+    ``force``), turn the model's stored flow into levels and check them against the measured
+    ones (Lagloire, 2026-12-07). Run daily: once fitted, it only says so."""
+    # The flow's lock: both write the model's levels, never at the same time.
+    with _locked("flow") as conn:
+        if conn is None:
+            return _skipped("flow")
+        report = pipeline.fit_ratings(conn, CAMELS_FLOW_DIR, force=force)
+        return {"status": "success", "gauges": {str(k): v for k, v in report["gauges"].items()},
+                "levels": {str(k): v for k, v in report["levels"].items()}}
+
+
 # 2026-12-06: the CAMELS-LUX daily files (observed river flow) the river model is tuned on, as
 # docker-compose.override.yml mounts the dataset for the worker.
 CAMELS_FLOW_DIR = os.environ.get("WEATHER_CAMELS_FLOW_DIR", "/app/data/camels_lux")
@@ -434,6 +449,11 @@ app.conf.beat_schedule.update({
         "task": "eddie_weather.tasks.update_forecast",
         "schedule": crontab(minute=20),
         "options": {"expires": 1800},
+    },
+    "eddie-weather-ratings-daily": {
+        "task": "eddie_weather.tasks.fit_ratings",
+        "schedule": crontab(hour=5, minute=40),
+        "options": {"expires": 3600},
     },
     "eddie-weather-flow-hourly": {
         "task": "eddie_weather.tasks.update_flow",
