@@ -259,6 +259,11 @@ clock, 14 December 2017 to 31 October 2021: about 134,000 pairs per gauge.
   "Pfaffenthal: measured 3.98 m, model 2.70 m, falling or steady in the next days, above the
   second alert level". The line is shown in the Rain panel under the Ground line
   (`weather-rain3d.js`), for the day the map shows; for today it is asked again every hour.
+* **Stand on the Red Bridge** (a row in the Rain panel, two buttons): the camera at eye height on
+  the Grand Duchess Charlotte Bridge, 74 m above the Alzette in Pfaffenthal, looking up or down
+  the valley, to watch the water rise during a replay (e.g. 14–15 July 2021, buildings off). The
+  height is the Pfaffenthal gauge's water on the 3D terrain (`/water-level/gauges.json`) + 74 m;
+  the bridge itself is not drawn.
 
 Limits: the curves come from 2017–2021; a river bed that changes later shifts them (the
 year-by-year ratio is printed with the scores: steady at Pfaffenthal, Mersch and Ettelbrück, a

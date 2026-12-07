@@ -881,6 +881,85 @@
       })
       .catch(function () { /* the line is extra: leave it as it was */ });
   }
+  // Stand on the Red Bridge (Lagloire, 2026-12-07; the teacher's request): the camera at eye
+  // height on the Grand Duchess Charlotte Bridge, 74 m above the Alzette in Pfaffenthal (bridge
+  // authorities' figure), looking up or down the valley - to watch the water rise during a replay.
+  // The height comes from the Pfaffenthal gauge, 250 m upstream: the water at its gauge zero on
+  // the twin's 3D terrain (GET /water-level/gauges.json); the valley's direction from it too.
+  var RED_BRIDGE = { lon: 6.131408, lat: 49.617742, aboveRiverM: 74.0, eyeM: 1.7 };
+  var bridgeGauge = null;
+
+  function standOnRedBridge(lookUpstream) {
+    var t = findTerria();
+    var scene = t && t.cesium && t.cesium.scene;
+    if (!scene) {
+      return;
+    }
+    var gauge = bridgeGauge ? Promise.resolve(bridgeGauge) :
+      fetch(BACKEND_URL + "/water-level/gauges.json")
+        .then(function (response) { return response.ok ? response.json() : { gauges: [] }; })
+        .then(function (data) {
+          bridgeGauge = (data.gauges || []).find(function (g) { return /pfaffenthal/i.test(g.name); }) || null;
+          return bridgeGauge;
+        })
+        .catch(function () { return null; });
+    gauge.then(function (g) {
+      // Without the gauge: the lowest terrain around the mid-span is the valley floor.
+      var river = g ? g.height_m : lowestAround(scene, RED_BRIDGE.lon, RED_BRIDGE.lat);
+      if (typeof river !== "number" || !isFinite(river)) {
+        river = DEFAULT_GROUND_M;
+      }
+      var downstream = g ? g.heading_deg : 15.0;
+      var heading = (lookUpstream ? downstream + 180.0 : downstream) % 360.0;
+      var eye = [0, 0, 0];
+      toEcef(RED_BRIDGE.lon, RED_BRIDGE.lat, river + RED_BRIDGE.aboveRiverM + RED_BRIDGE.eyeM, eye, 0);
+      scene.camera.flyTo({
+        destination: { x: eye[0], y: eye[1], z: eye[2] },
+        orientation: { heading: heading * Math.PI / 180, pitch: -28 * Math.PI / 180, roll: 0 },
+        duration: 3
+      });
+    });
+  }
+
+  function lowestAround(scene, lon, lat) {
+    var lowest = Infinity;
+    for (var r = 60; r <= 140; r += 40) {
+      for (var a = 0; a < 360; a += 30) {
+        var dLat = r * Math.cos(a * Math.PI / 180) / 111320;
+        var dLon = r * Math.sin(a * Math.PI / 180) / (111320 * Math.cos(lat * Math.PI / 180));
+        var h;
+        try {
+          h = scene.globe.getHeight({ longitude: (lon + dLon) * Math.PI / 180, latitude: (lat + dLat) * Math.PI / 180, height: 0 });
+        } catch (e) {
+          h = undefined;
+        }
+        if (typeof h === "number" && isFinite(h) && h < lowest) {
+          lowest = h;
+        }
+      }
+    }
+    return lowest;
+  }
+
+  function bridgeRow() {
+    var row = document.createElement("div");
+    row.id = "eddie-red-bridge";
+    row.style.margin = "6px 0 2px";
+    row.title = "Stand on the Grand Duchess Charlotte Bridge (Red Bridge), 74 m above the Alzette in Pfaffenthal. " +
+      "Replay a flood day (e.g. 14-15/07/2021, 3D buildings off) and press play to watch the water rise below. " +
+      "The bridge itself is not drawn.";
+    row.appendChild(document.createTextNode("Stand on the Red Bridge: "));
+    [["look upstream", true], ["look downstream", false]].forEach(function (choice, i) {
+      var button = document.createElement("button");
+      button.type = "button";
+      button.textContent = choice[0];
+      button.style.cssText = "margin-left:" + (i ? "4px" : "0") + ";padding:1px 6px;cursor:pointer;" +
+        "border:1px solid rgba(255,255,255,0.4);border-radius:3px;background:transparent;color:inherit;font:inherit";
+      button.addEventListener("click", function () { standOnRedBridge(choice[1]); });
+      row.appendChild(button);
+    });
+    return row;
+  }
   var checkbox = null;
 
   function note(text) {
@@ -1048,6 +1127,7 @@
       "gauges whose curve holds for floods are listed. Daily means: a flash flood peaks higher within the day.";
     riverElement.textContent = riverShown && riverAnswers[riverShown] ? riverAnswers[riverShown] : "";
     box.appendChild(riverElement);
+    box.appendChild(bridgeRow());
     box.appendChild(climateSection());
     info.parentNode.insertBefore(box, info.nextSibling);
   }
