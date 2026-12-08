@@ -776,12 +776,31 @@ def latest_gauge_levels() -> list:
         water_level_cm and alert_status. Empty when nothing is stored yet.
     """
     engine = setup_environment.get_database()
+    # Lagloire, 2026-12-08: a skip-scan on the primary key (station_id, datetime) instead of
+    # DISTINCT ON over the whole table. DISTINCT ON sorted all ~4.5 million readings to keep
+    # 16 rows (~3.4 s per /water-level/latest, i.e. at every map opening); this jumps to each
+    # station's newest reading through the index (~0.5 ms). Same rows, same order: checked on
+    # the twin's data (16 rows each, no difference either way with EXCEPT).
     query = text(
         f"""
-        SELECT DISTINCT ON (station_id)
-            station_id, station_name, river_name, datetime, water_level_cm, alert_status
-        FROM {HISTORY_TABLE}
-        ORDER BY station_id, datetime DESC
+        WITH RECURSIVE stations AS (
+            SELECT min(station_id) AS id FROM {HISTORY_TABLE}
+            UNION ALL
+            SELECT (SELECT min(station_id) FROM {HISTORY_TABLE} WHERE station_id > stations.id)
+            FROM stations WHERE stations.id IS NOT NULL
+        )
+        SELECT latest.station_id, latest.station_name, latest.river_name, latest.datetime,
+               latest.water_level_cm, latest.alert_status
+        FROM stations
+        CROSS JOIN LATERAL (
+            SELECT station_id, station_name, river_name, datetime, water_level_cm, alert_status
+            FROM {HISTORY_TABLE}
+            WHERE station_id = stations.id
+            ORDER BY datetime DESC
+            LIMIT 1
+        ) AS latest
+        WHERE stations.id IS NOT NULL
+        ORDER BY latest.station_id
         """
     )
     with engine.connect() as conn:
