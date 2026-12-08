@@ -40,6 +40,12 @@ from flask import Blueprint, jsonify, request
 
 blueprint = Blueprint("eddie_weather", __name__)
 
+# 2026-12-08: a start and an end line for every backend request (all modules), to find what
+# freezes the twin; see request_log.py. WEATHER_REQUEST_LOG=0 switches it off.
+from eddie_weather import request_log  # noqa: E402  pylint: disable=wrong-import-position
+
+request_log.install(blueprint)
+
 VARIABLES = ("rain_best", "rain", "rain_measured", "station_coverage", "temperature", "soil_moisture", "flow",
              "river_level")
 LEVELS = ("auto", "15min", "hour", "day", "month", "season", "year")

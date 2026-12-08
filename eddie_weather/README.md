@@ -270,6 +270,17 @@ year-by-year ratio is printed with the scores: steady at Pfaffenthal, Mersch and
 slow drift of about 2 % a year at Hesperange). Daily levels hide the hours of a flash flood. The
 July 2021 peak is one event: the errors there are the honest test, not a statistic.
 
+## The request log (2026-12-08)
+
+To find what freezes the twin, `request_log.py` writes one line when **any** backend request
+starts (`REQ>`) and one when it ends (`REQ<`, with status, seconds and size), for every module.
+A request killed by gunicorn's 600 s timeout never ends, so it shows as a start without an end,
+which gunicorn's own access log cannot show. It only observes (nothing about a request changes,
+its errors are swallowed); `WEATHER_REQUEST_LOG=0` switches it off. `analyze_requests.ps1` (on the
+PC) reads the lines from `docker logs backend_digital_twin`, names the request that held each
+killed worker (the culprit) apart from those waiting behind it, and ranks the time per kind of
+request.
+
 ## The area of interest (Robin's AOI module)
 
 * `GET /weather/aoi` reads the current reach from the AOI module's tables (read only) and gives
@@ -308,6 +319,7 @@ A sub-catchment is whole: for a short reach it is larger than the land near the 
 | `hydro.py` | GR4J, CemaNeige snow, Oudin evaporation, KGE and NSE, DDS calibration |
 | `ground.py` | The ground in one line: soil against the usual, snow, air (2026-12-06) |
 | `rating.py` | Rating curves flow <-> water level, cleaning of the levels, their scores (2026-12-07) |
+| `request_log.py` | A start and an end line for every backend request, to find what freezes the twin (2026-12-08) |
 | `alzette.py` | The six gauges, their order, the model periods |
 | `camels.py`, `check_camels.py` | Reading CAMELS-LUX; quick model check on CAMELS-LUX alone |
 | `db.py` | The tables, every read and write, the quality ranks |
