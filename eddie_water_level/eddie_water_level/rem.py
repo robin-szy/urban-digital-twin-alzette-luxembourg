@@ -513,11 +513,24 @@ def _level(key) -> dict:
         return {"wet": np.packbits(computed["wet"]), "mesh": _mesh(key, computed, _area())}
 
 
+# Lagloire, 2026-12-08: the wet cells on their own, without the 3D mesh. wet_mask used to read
+# _level, which also builds the drawn mesh of the level; the flood-day 3D buildings only need the
+# wet cells, but paid for a mesh at each of the day's levels. A freeze snapshot (py-spy, 10 samples
+# out of 10 in flood_grid._mesh) and a check on the twin's data for 14/07/2021 (55 levels; 6 compared:
+# identical wet cells, 15.3 s per level with the mesh, 1.2 s without) showed it: the day took about
+# 14 min, over gunicorn's 600 s, so the request was always killed. level_mesh (the drawn water) is
+# unchanged and still uses _level.
+@functools.lru_cache(maxsize=LEVEL_CACHE_SIZE)
+def _wet(key) -> np.ndarray:
+    with _LOCK:
+        return np.packbits(compute_level(key)["wet"])
+
+
 def wet_mask(key) -> np.ndarray:
     """The computation-grid cells under water for a gauge level key (bool)."""
     grid = dem_grid()
     count = grid["shape"][0] * grid["shape"][1]
-    return np.unpackbits(_level(key)["wet"], count=count).astype(bool).reshape(grid["shape"])
+    return np.unpackbits(_wet(key), count=count).astype(bool).reshape(grid["shape"])
 
 
 def level_mesh(key) -> dict:
