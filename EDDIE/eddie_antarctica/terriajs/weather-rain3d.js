@@ -1106,19 +1106,33 @@
       "area as the buildings: no rain upstream or outside it.";
     areaText = areaRow;
     areaRow.textContent = "Rain shown for: " + (area ? areaLabel(area) : "...");
-    box.appendChild(areaRow);
+    box.appendChild(label);
+    // The texts (area, rain, ground, river) fold away (2026-12-09): closed by default, the choice is kept.
+    var details = document.createElement("details");
+    details.id = "eddie-rain-details";
+    details.style.marginTop = "4px";
+    details.open = window.localStorage.getItem("eddie-rain-details") === "open";
+    details.addEventListener("toggle", function () {
+      window.localStorage.setItem("eddie-rain-details", details.open ? "open" : "closed");
+    });
+    var summary = document.createElement("summary");
+    summary.textContent = "Rain, ground and river now";
+    summary.style.cursor = "pointer";
+    summary.style.fontWeight = "600";
+    details.appendChild(summary);
+    details.appendChild(areaRow);
+    box.appendChild(details);
     noteElement = document.createElement("div");
     noteElement.id = "eddie-rain3d-note";
     noteElement.textContent = lastNote;
-    box.insertBefore(label, areaRow);
-    box.appendChild(noteElement);
+    details.appendChild(noteElement);
     groundElement = document.createElement("div");
     groundElement.id = "eddie-ground-note";
     groundElement.style.marginTop = "4px";
     groundElement.title = "Soil water of the top metre (ERA5-Land) against the same time of year in 1991-2020, " +
       "snow on the ground (snow routine of the river model) and air temperature, for the area shown.";
     groundElement.textContent = groundShown && groundAnswers[groundShown] ? groundAnswers[groundShown] : "";
-    box.appendChild(groundElement);
+    details.appendChild(groundElement);
     riverElement = document.createElement("div");
     riverElement.id = "eddie-river-note";
     riverElement.style.marginTop = "4px";
@@ -1126,7 +1140,7 @@
       "river model's flow turned into a level with each gauge's rating curve (fitted on 2017-2021). Only " +
       "gauges whose curve holds for floods are listed. Daily means: a flash flood peaks higher within the day.";
     riverElement.textContent = riverShown && riverAnswers[riverShown] ? riverAnswers[riverShown] : "";
-    box.appendChild(riverElement);
+    details.appendChild(riverElement);
     box.appendChild(bridgeRow());
     box.appendChild(climateSection());
     info.parentNode.insertBefore(box, info.nextSibling);
