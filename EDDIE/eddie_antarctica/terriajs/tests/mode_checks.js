@@ -161,11 +161,12 @@ function microtasks() {
   equal(casual.loadPosition({ getItem: function () { throw new Error("blocked"); } }), null, "blocked storage");
 
   // --- Shared state: Casual buttons act on the twin's own state (water-level-control.js) ----------
-  win = load(fakeWindow(memoryStorage()), "water-level-control.js");
+  var twinStorage = memoryStorage();
+  win = load(fakeWindow(twinStorage), "water-level-control.js");
   load(win, "casual-ui.js");
   var twin = win.AlzetteTwin;
   equal(names.slice().sort(), twin.LAYER_NAMES.slice().sort(), "every Casual button is a shared layer");
-  equal(twin.getState().layers, { rain: true, river: true, buildings: false, zones: false, names: false }, "defaults");
+  equal(twin.getState().layers, { rain: false, river: true, buildings: false, zones: false, names: false }, "defaults (rain off: 2026-12-09)");
   var changes = [];
   win.addEventListener("alzette-twin-change", function (event) { changes.push(event.detail); });
 
@@ -177,17 +178,20 @@ function microtasks() {
   win.CasualUI.toggle(twin, "buildings");
   await microtasks();
   equal(twin.getState().layers.buildings, true, "buildings shown");
-  assert(win.location.hash.indexOf("/terria-water-init/layers/rain/") >= 0, "rain kept in the init file: " + win.location.hash);
+  assert(win.location.hash.indexOf("layers/rain") < 0, "rain not in the init file while off: " + win.location.hash);
   assert(/buildings\.json$/.test(win.location.hash), "buildings in the init file: " + win.location.hash);
 
   win.CasualUI.toggle(twin, "rain");
   win.CasualUI.toggle(twin, "zones");
   win.CasualUI.toggle(twin, "names");
   await microtasks();
-  equal(twin.getState().layers, { rain: false, river: false, buildings: true, zones: true, names: true }, "all switched");
-  assert(win.location.hash.indexOf("layers/zones-hq100/") >= 0, "flood zones in the init file: " + win.location.hash);
+  equal(twin.getState().layers, { rain: true, river: false, buildings: true, zones: true, names: true }, "all switched");
+  equal(twinStorage.getItem("eddie-rain-layer"), "1", "the rain choice is kept");
+  equal(load(fakeWindow(twinStorage), "water-level-control.js").AlzetteTwin.getState().layers.rain, true,
+    "a kept rain choice is the next default");
+  assert(/layers\/([^/]*,)?zones-hq100[,/]/.test(win.location.hash), "flood zones in the init file: " + win.location.hash);
   assert(win.location.hash.indexOf("names/streets,other/") >= 0, "place names in the init file: " + win.location.hash);
-  assert(win.location.hash.indexOf("rain") < 0, "rain left out: " + win.location.hash);
+  assert(/layers\/[^/]*rain/.test(win.location.hash), "rain in the init file once on: " + win.location.hash);
   // Casual "Show river" switches the secondary rivers with the water.
   assert(win.location.hash.indexOf("secondary-rivers") < 0, "secondary rivers off with the river: " + win.location.hash);
   win.CasualUI.toggle(twin, "river");

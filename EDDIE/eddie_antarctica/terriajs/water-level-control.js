@@ -43,9 +43,13 @@
   var GAUGES = [["pf", "Pfaffenthal", "pfaffenthal"], ["he", "Hesperange", "hesperange"], ["li", "Livange", "livange"]];
   var gaugeEnabled = { pf: true, he: true, li: true };
   var SCENARIO_NAMES = ["hq10", "hq100", "hqextreme"];
+  var RAIN_LAYER_KEY = "eddie-rain-layer";
+
   // Map layers added by the backend with the layers/<kinds>/ prefix (listed in every init file while
-  // shown): rain (on by default, as before), the official flood zones, and the water-fee model's result.
-  var mapLayers = { rain: true, "zones-hq10": false, "zones-hq100": false, "zones-hqextreme": false, fees: false,
+  // shown): rain, the official flood zones, and the water-fee model's result.
+  // 2026-12-09 (user request): the rain off by default - it came back on every AOI switch, whose new
+  // init lists the layers chosen here; "Show rain" now keeps its choice in the browser.
+  var mapLayers = { rain: storedFlag(RAIN_LAYER_KEY, false), "zones-hq10": false, "zones-hq100": false, "zones-hqextreme": false, fees: false,
     // AOI change (2026-11-25): the current reach's centerline and area ("Area of interest" category).
     // 2026-12-02: the centerline comes with its tributaries (baby blue); the area is the watersheds.
     "aoi-centerline": false, "aoi-watersheds": false,
@@ -470,6 +474,9 @@
 
   function toggleMapLayer(kind, checked) {
     mapLayers[kind] = checked;
+    if (kind === "rain") {
+      storeFlag(RAIN_LAYER_KEY, checked);
+    }
     if (kind === "rain" && checked && replayDate) {
       prepareRain(replayDate);
     } else if (kind === "rain") {
