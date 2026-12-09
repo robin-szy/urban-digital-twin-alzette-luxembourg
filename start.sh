@@ -29,6 +29,8 @@ RAW_DIR="$DATA_DIR/raw"
 # Generated outputs (git-ignored, apart from the raw data).
 TERRAIN_DIR="$EDDIE_DIR/data/terrain"
 MASTER_DEM="$TERRAIN_DIR/dem_merged.tif"
+# The 5 m DEM the flood costs read (FLOOD_COSTS_INPUT_DEM), made from the master DEM.
+FLOOD_COSTS_DEM="$TERRAIN_DIR/dem_flood_costs_5m.tif"
 LIDAR_DIR="$TERRAIN_DIR/lidar_egm2008"
 # The 3D terrain tiles: a Docker volume (docker-compose.override.yml mounts it into the backend).
 TERRAIN_TILES_VOLUME=lidar_terrain
@@ -511,6 +513,21 @@ build_master_dem() {
   [[ -s "$MASTER_DEM" ]] || fail "The master DEM was not written: $(shown_path "$MASTER_DEM") is missing (output above)."
 }
 
+build_flood_costs_dem() {
+  # data/terrain/dem_merged.tif -> data/terrain/dem_flood_costs_5m.tif (5 m, what the flood costs read: they
+  # stop above 20 M pixels per reach, which the 0.5 m master exceeds). A few minutes for the national DEM.
+  local user_args=()
+  command -v cygpath > /dev/null || user_args=(--user "$(id -u):$(id -g)")
+  local status=0
+  docker run --rm "${user_args[@]}" -e PYTHONUNBUFFERED=1 -e GDAL_CACHEMAX=128 --entrypoint /venv/bin/python \
+    -v "$(host_path "$EDDIE_DIR"):/project" "$BACKEND_IMAGE" /project/scripts/make_flood_costs_dem.py \
+    --record-as EDDIE/eddie_antarctica/data/terrain/dem_merged.tif || status=$?
+  # Not fatal: the twin runs without it; only the flood costs fail until it exists.
+  [[ $status == 0 && -f "${FLOOD_COSTS_DEM%.tif}.sources.json" ]] ||
+    warn "The flood-cost DEM was not built (scripts/make_flood_costs_dem.py, exit $status). $(exit_hint "$status")" \
+      "The twin starts, but flood costs cannot be computed until it is; run $SELF again."
+}
+
 build_rem() {
   # data/terrain/dem_merged.tif + the river channel -> data/rem/ (Relative Elevation Model and its overlays).
   mkdir -p "$REM_DIR"
@@ -532,7 +549,7 @@ build_rem() {
 
 generate() {
   step "Generating data derived from data/raw$([[ $FORCE == 1 ]] && echo " (forced)")"
-  local started=$SECONDS need_dem=0 need_tiles=0 need_rem=0
+  local started=$SECONDS need_dem=0 need_tiles=0 need_rem=0 need_fc_dem=0
   mkdir -p "$FLOOD_COSTS_DIR"
   stage_model_inputs
 
@@ -547,9 +564,14 @@ generate() {
   { [[ $need_dem == 1 || ! -f "$LIDAR_DIR/build.stamp" ]] || newer "$MASTER_DEM" "$LIDAR_DIR/build.stamp" ||
     ! terrain_tiles_installed; } && need_tiles=1
   { [[ $FORCE == 1 || $need_dem == 1 ]] || newer "$MASTER_DEM" "$REM_DIR/rem.json"; } && need_rem=1
+  # The flood-cost DEM: make_flood_costs_dem.py writes its sources file last, so a missing or older one means
+  # an interrupted build.
+  local fc_sources="${FLOOD_COSTS_DEM%.tif}.sources.json"
+  { [[ $FORCE == 1 || $need_dem == 1 || ! -f "$FLOOD_COSTS_DEM" || ! -f "$fc_sources" ]] ||
+    newer "$MASTER_DEM" "$FLOOD_COSTS_DEM" || newer "$FLOOD_COSTS_DEM" "$fc_sources"; } && need_fc_dem=1
 
-  if [[ $need_dem == 0 && $need_tiles == 0 && $need_rem == 0 ]]; then
-    info "Master DEM, 3D terrain tiles and REM are up to date"
+  if [[ $need_dem == 0 && $need_tiles == 0 && $need_rem == 0 && $need_fc_dem == 0 ]]; then
+    info "Master DEM, flood-cost DEM, 3D terrain tiles and REM are up to date"
     return
   fi
   info "Building the backend image the generation runs in (long the first time, cached afterwards)"
@@ -560,6 +582,12 @@ generate() {
     build_master_dem
   else
     info "Master DEM up to date"
+  fi
+  if [[ $need_fc_dem == 1 ]]; then
+    info "Flood-cost DEM: dem_merged.tif -> EDDIE/eddie_antarctica/data/terrain/dem_flood_costs_5m.tif (5 m, a few minutes)"
+    build_flood_costs_dem
+  else
+    info "Flood-cost DEM up to date"
   fi
   if [[ $need_tiles == 1 ]]; then
     info "3D terrain tiles: dem_merged.tif -> Docker volume $TERRAIN_TILES_VOLUME (hours for the national 0.5 m DEM; an interrupted build resumes)"
@@ -715,7 +743,7 @@ reset() {
     esac
     shift
   done
-  local targets=("EDDIE/eddie_antarctica/data/terrain/  (master DEM, geoid grid)"
+  local targets=("EDDIE/eddie_antarctica/data/terrain/  (master DEM, flood-cost DEM, geoid grid)"
                  "the Docker volumes $TERRAIN_TILES_VOLUME (3D terrain tiles) and lidar_terrain_work"
                  "EDDIE/eddie_antarctica/data/rem/      (Relative Elevation Model)"
                  "model inputs staged into EDDIE/eddie_antarctica/src/static/geo/ (listed in .staged-by-start)")

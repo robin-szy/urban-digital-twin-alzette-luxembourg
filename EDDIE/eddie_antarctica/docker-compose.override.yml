@@ -150,7 +150,10 @@ services:
       - FLOOD_COSTS_PROJECT_ROOT=/app/data/flood_costs
       - FLOOD_COSTS_RUNS_DIR=/app/data/flood_costs/runs
       - FLOOD_COSTS_GDAL_LIBRARY=/venv/lib/libgdal.so
-      - FLOOD_COSTS_INPUT_DEM=/app/data/terrain/dem_merged.tif
+      # 5 m DEM made from dem_merged.tif by scripts/make_flood_costs_dem.py (start.sh rebuilds it when the
+      # master changes). Not dem_merged.tif itself: the flood costs read the whole window around a reach and
+      # stop above 20 M pixels, which the 0.5 m master exceeds; their model was validated on 5 m terrain.
+      - FLOOD_COSTS_INPUT_DEM=/app/data/terrain/dem_flood_costs_5m.tif
       - FLOOD_COSTS_INPUT_JRC_WORKBOOK=/app/src/static/geo/copy_of_global_flood_depth-damage_functions__30102017.xlsx
       # Devika's human-reviewed OSM classifications (not recomputed here)
       - FLOOD_COSTS_STAGE_OSM=${FLOOD_COSTS_STAGE_OSM:-/app/src/static/geo}

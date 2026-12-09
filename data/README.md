@@ -74,6 +74,7 @@ outside `data/`:
 | Output | From |
 |---|---|
 | `EDDIE/eddie_antarctica/data/terrain/dem_merged.tif` | `raw/filled_dem.tif` (master DEM the backend reads; also sets the map's home view) |
+| `EDDIE/eddie_antarctica/data/terrain/dem_flood_costs_5m.tif` | the master DEM, resampled to 5 m (`scripts/make_flood_costs_dem.py`, bilinear, pixel edges on multiples of 5 m): the DEM the flood costs read (`FLOOD_COSTS_INPUT_DEM`; the 0.5 m master is too large for them). `.sources.json` next to it records how it was made |
 | `EDDIE/eddie_antarctica/data/terrain/lidar_egm2008/` | the master DEM: 3D terrain tiles with ellipsoid heights (EGM2008 geoid) |
 | `EDDIE/eddie_antarctica/data/rem/` | the master DEM and the OSM river channel: Relative Elevation Model |
 | `EDDIE/eddie_antarctica/src/static/geo/<staged files>` | `raw/static_geo/*` and the river kilometre markers |
