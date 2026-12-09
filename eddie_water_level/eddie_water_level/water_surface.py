@@ -196,9 +196,26 @@ def terrain_height_offset(x, y, crs=2169) -> np.ndarray:
     if grid is None:
         return np.full(x.shape, TERRAIN_HEIGHT_OFFSET_M)
     interpolator, grid_crs = grid
-    points = gpd.GeoSeries(gpd.points_from_xy(x.ravel(), y.ravel()), crs=crs).to_crs(grid_crs)
-    values = interpolator(np.column_stack([points.y.to_numpy(), points.x.to_numpy()]))
+    # Robin, 2026-12-09: one cached transformer per CRS pair instead of a GeoSeries and its CRS objects
+    # at each call (they cost ~10 ms a call: 4.7 s per level when the arrows had one call each); the
+    # same coordinates as GeoSeries.to_crs (tests/test_arrow_offsets.py).
+    gx, gy = _geoid_transformer(_crs_key(crs), _crs_key(grid_crs)).transform(x.ravel(), y.ravel())
+    values = interpolator(np.column_stack([np.asarray(gy, dtype="float64"), np.asarray(gx, dtype="float64")]))
     return values.reshape(x.shape) + TERRAIN_HEIGHT_OFFSET_M
+
+
+def _crs_key(crs):
+    """A hashable form of a CRS that pyproj reads as GeoSeries.to_crs does (CRS objects by their WKT)."""
+    return crs if isinstance(crs, (int, str)) else crs.to_wkt()
+
+
+@functools.lru_cache(maxsize=8)
+def _geoid_transformer(source, target):
+    """The (always x, y) transformer from a CRS to the geoid grid's CRS."""
+    # pylint: disable=import-outside-toplevel
+    from pyproj import CRS, Transformer
+
+    return Transformer.from_crs(CRS.from_user_input(source), CRS.from_user_input(target), always_xy=True)
 
 
 # ============================================================

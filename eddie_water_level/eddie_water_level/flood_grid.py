@@ -36,14 +36,25 @@ Flow direction
 Gauge stages are rounded to WATER_LEVEL_STEP_CM. Each rounded level is computed once and kept
 (LEVEL_CACHE_SIZE levels), so the map switches between precomputed levels.
 
+Drawn levels (level_mesh) are also saved to disk, gzipped, in WATER_LEVEL_MESH_CACHE_DIR (one
+subfolder per stamp of the drawing's data and settings, see _level_mesh_inputs; empty: off), and
+served from there after a restart. Whenever a change alters a drawing, raise LEVEL_MESH_VERSION, or
+the saved drawings stay in use. tests/reference_levels.py tells: it compares fresh drawings of a few
+levels with hashes recorded before the change (how to run it: tests/README.md).
+
 The grid covers the river area (GRID_MARGIN_M around the river lines) within the DEM (TERRAIN_DEM):
 outside the DEM there is no terrain to compare the water with, and the map terrain is flat there.
 """
 
 import base64
 import functools
+import gzip  # disk cache of drawn levels (2026-12-09)
+import hashlib
+import json
+import logging
 import os
 import pathlib  # disk cache of water_extent (2026-11-25)
+import shutil
 import threading
 
 import geopandas as gpd
@@ -135,6 +146,8 @@ ARROW_SEARCH_M = 40.0
 MESH_FORMAT = 2
 
 _LOCK = threading.Lock()
+
+LOGGER = logging.getLogger(__name__)
 
 
 # ============================================================
@@ -480,7 +493,124 @@ def wet_mask(key) -> np.ndarray:
 
 
 def level_mesh(key) -> dict:
-    """The drawn mesh of a level key (see _mesh, or flood_sections._mesh), by LIVE_WATER_METHOD / WATER_SURFACE_METHOD."""
+    """
+    The drawn mesh of a level key (see _mesh, or flood_sections._mesh), by LIVE_WATER_METHOD /
+    WATER_SURFACE_METHOD: from memory, else from disk (LEVEL_MESH_CACHE_DIR), else drawn and saved.
+    """
+    return _level_mesh_cached(key)
+
+
+# ============================================================
+# DRAWN LEVELS ON DISK
+# ============================================================
+# Robin, 2026-12-09: a drawn level was kept in memory only (LEVEL_CACHE_SIZE levels), so a restart,
+# or a flood day of ~55 levels, drew the same levels again (12-25 s each with the national DEM).
+# The drawing of a key depends only on the data and settings below, and the gauge history has ~980
+# distinct keys (2017-2026), so each drawn level is saved, gzipped, under a folder named after a
+# stamp of those inputs. Source files are deliberately not part of the stamp (an edit of a .py file
+# dropped the byte-identical buildings cache four times in Dec 2026): raise LEVEL_MESH_VERSION
+# instead whenever a change alters the drawing (tests/reference_levels.py shows whether it does).
+
+# Raise by one whenever the drawing of a level changes (format, values, arrows, stats).
+LEVEL_MESH_VERSION = 1
+
+# Folder of the saved levels (a subfolder per stamp); empty: no disk cache.
+LEVEL_MESH_CACHE_DIR = os.environ.get("WATER_LEVEL_MESH_CACHE_DIR", "/stored_data/water_level_mesh_cache")
+
+
+def _level_mesh_inputs() -> dict:
+    """What a drawn level depends on: data files (by size and modification time), the REM stamp and settings."""
+    # pylint: disable=import-outside-toplevel
+    from eddie_water_level import rem, water_surface
+
+    files = [water_surface.TERRAIN_DEM, water_surface.TERRAIN_GEOID_GRID, water_surface.KILOMETRAGE_GPKG, water_surface.OSM_GPKG]
+    for name in water_surface.SCENARIOS.values():
+        folder = water_surface.FLOOD_HAZARD_DIR / name
+        files += sorted(folder.glob("*")) if folder.is_dir() else [folder]
+    rem_json = rem.REM_CACHE_DIR / "rem.json"
+    try:
+        rem_stamp = json.loads(rem_json.read_text())["stamp"]
+    except (OSError, ValueError, KeyError):
+        rem_stamp = None
+    env = {k: v for k, v in sorted(os.environ.items()) if _shapes_drawing(k)}
+    return {"version": LEVEL_MESH_VERSION, "mesh_format": MESH_FORMAT, "rem_format": rem.REM_FORMAT, "files": files, "rem": rem_stamp, "env": env}
+
+
+# Settings (environment variables) of flood_grid, rem, flood_sections and water_surface that shape a
+# drawing: these prefixes and names (a new setting of the drawing must match one of them).
+_DRAWING_SETTING_PREFIXES = ("WATER_", "REM_", "SECTION_", "LOW_WATER_", "TERRAIN_")
+_DRAWING_SETTING_NAMES = ("MANNING_N", "SLOPE_SMOOTHING_M", "CHANNEL_MARGIN", "FLOOD_HAZARD_DIR", "OSM_GPKG")
+
+
+def _shapes_drawing(name: str) -> bool:
+    """True for a setting that shapes a drawing (cache folders and sizes do not)."""
+    if "CACHE" in name or name == "TERRAIN_DATA_DIR":
+        return False
+    return name.startswith(_DRAWING_SETTING_PREFIXES) or name.endswith("_METHOD") or name in _DRAWING_SETTING_NAMES
+
+
+@functools.lru_cache(maxsize=1)
+def _level_mesh_stamp() -> str:
+    inputs = _level_mesh_inputs()
+    stamps = []
+    for path in inputs["files"]:
+        path = pathlib.Path(path)
+        stat = path.stat() if path.exists() else None
+        stamps.append(f"{path.name}:{stat.st_size}:{stat.st_mtime_ns}" if stat else f"{path.name}:missing")
+    text = json.dumps({**inputs, "files": stamps}, sort_keys=True)
+    return f"v{LEVEL_MESH_VERSION}-{hashlib.md5(text.encode()).hexdigest()[:16]}"
+
+
+@functools.lru_cache(maxsize=1)
+def _level_mesh_dir() -> pathlib.Path | None:
+    """The folder of the current stamp, or None without a disk cache. Removes other stamps' folders and stale partial files."""
+    if not LEVEL_MESH_CACHE_DIR:
+        return None
+    root = pathlib.Path(LEVEL_MESH_CACHE_DIR)
+    folder = root / _level_mesh_stamp()
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        for other in root.iterdir():
+            if other.is_dir() and other != folder:
+                shutil.rmtree(other, ignore_errors=True)
+        for partial in folder.glob(".*.tmp-*"):
+            partial.unlink(missing_ok=True)
+    except OSError as exc:
+        LOGGER.warning("No disk cache of drawn levels in %s: %s", root, exc)
+        return None
+    return folder
+
+
+@functools.lru_cache(maxsize=LEVEL_CACHE_SIZE)
+def _level_mesh_cached(key) -> dict:
+    folder = _level_mesh_dir()
+    path = folder / f"{key_text(key)}.json.gz" if folder else None
+    if path is not None and path.is_file():
+        try:
+            with gzip.open(path, "rt", encoding="utf-8") as handle:
+                return json.load(handle)
+        except (OSError, ValueError, EOFError) as exc:
+            LOGGER.warning("Drawn level %s unreadable, drawing it again: %s", path, exc)
+    mesh = _draw_level_mesh(key)
+    if path is not None:
+        _save_level_mesh(path, mesh)
+    return mesh
+
+
+def _save_level_mesh(path: pathlib.Path, mesh: dict) -> None:
+    """Writes a drawn level atomically (a partial file never has the final name); failures only log."""
+    partial = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    try:
+        with gzip.open(partial, "wt", encoding="utf-8", compresslevel=1) as handle:
+            json.dump(mesh, handle, separators=(",", ":"))
+        os.replace(partial, path)
+    except OSError as exc:
+        LOGGER.warning("Drawn level %s not saved: %s", path, exc)
+        partial.unlink(missing_ok=True)
+
+
+def _draw_level_mesh(key) -> dict:
+    """Draws a level key, by LIVE_WATER_METHOD / WATER_SURFACE_METHOD (each method keeps its own levels in memory)."""
     if uses_rem(key):
         # pylint: disable=import-outside-toplevel
         from eddie_water_level import rem
@@ -536,15 +666,22 @@ def _node_values(values: np.ndarray, factor: int, rows: int, cols: int, reduce: 
     (up to four) mesh cells around it, ignoring NaN. With "max", every corner of a mesh cell is at
     least as high as any point of that cell, so the drawn water never dips under it.
     """
-    blocks = _blocks(values, factor, rows, cols)
+    per_cell = _cell_values(_blocks(values, factor, rows, cols), reduce)
+    padded = np.pad(per_cell, 1, constant_values=np.nan)
+    return _combine_picks([padded[dr: dr + rows + 1, dc: dc + cols + 1] for dr in (0, 1) for dc in (0, 1)], reduce)
+
+
+def _cell_values(blocks: np.ndarray, reduce: str) -> np.ndarray:
+    """Per mesh cell, the highest or mean value of its computation cells; blocks as _blocks returns them."""
     with np.errstate(invalid="ignore"):
         if reduce == "max":
-            per_cell = np.fmax.reduce(np.fmax.reduce(blocks, axis=3), axis=1)
-        else:
-            counts = np.isfinite(blocks).sum(axis=(1, 3))
-            per_cell = np.where(counts > 0, np.nansum(blocks, axis=(1, 3)) / np.maximum(counts, 1), np.nan)
-    padded = np.pad(per_cell, 1, constant_values=np.nan)
-    picks = [padded[dr: dr + rows + 1, dc: dc + cols + 1] for dr in (0, 1) for dc in (0, 1)]
+            return np.fmax.reduce(np.fmax.reduce(blocks, axis=3), axis=1)
+        counts = np.isfinite(blocks).sum(axis=(1, 3))
+        return np.where(counts > 0, np.nansum(blocks, axis=(1, 3)) / np.maximum(counts, 1), np.nan)
+
+
+def _combine_picks(picks: list, reduce: str) -> np.ndarray:
+    """Per node, the highest or mean of the four mesh cells around it (picks: north-west, north-east, south-west, south-east)."""
     if reduce == "max":
         out = picks[0]
         for pick in picks[1:]:
@@ -553,6 +690,76 @@ def _node_values(values: np.ndarray, factor: int, rows: int, cols: int, reduce: 
     stack = np.stack(picks)
     counts = np.isfinite(stack).sum(axis=0)
     return np.where(counts > 0, np.nansum(stack, axis=0) / np.maximum(counts, 1), np.nan)
+
+
+def _node_values_at(values: np.ndarray, own: np.ndarray, factor: int, rows: int, cols: int, reduce: str,
+                    node_rows: np.ndarray, node_cols: np.ndarray) -> np.ndarray:
+    """
+    _node_values(np.where(own, values, nan), ...) at the given nodes only.
+
+    Robin, 2026-12-09: _mesh computed the node values of the whole grid (56 M computation cells, 14 M
+    mesh cells with the national DEM) and kept those of the drawn nodes: ~11 s of a level whose water
+    covers 0.4-2.4 % of the grid. Here only the mesh cells around the given nodes are reduced, with
+    the same operations in the same layout and order, so the values are bit-identical
+    (tests/test_node_values.py, tests/reference_levels.json).
+    """
+    # The four mesh cells around each node, in _node_values's order (padded[r + dr, c + dc]).
+    cell_rows = np.stack([node_rows - 1 + dr for dr in (0, 1) for _ in (0, 1)])
+    cell_cols = np.stack([node_cols - 1 + dc for _ in (0, 1) for dc in (0, 1)])
+    inside = (cell_rows >= 0) & (cell_rows < rows) & (cell_cols >= 0) & (cell_cols < cols)
+    flat = np.where(inside, cell_rows * cols + cell_cols, -1)
+    needed = np.unique(flat[inside])
+    # Their computation cells laid out as _blocks lays out a grid of one row of mesh cells: (1, factor, n, factor).
+    need_rows, need_cols = np.divmod(needed, cols)
+    offsets = np.arange(factor)
+    comp_rows = need_rows[None, :, None] * factor + offsets[:, None, None]
+    comp_cols = need_cols[None, :, None] * factor + offsets[None, None, :]
+    blocks = np.where(own[comp_rows, comp_cols], values[comp_rows, comp_cols], np.nan)
+    per_cell = _cell_values(blocks.reshape(1, factor, len(needed), factor), reduce)[0]
+    if not len(needed):
+        return _combine_picks([np.full(len(node_rows), np.nan, dtype=per_cell.dtype)] * 4, reduce)
+    # Outside the grid a pick is NaN, as _node_values's padding.
+    position = np.searchsorted(needed, np.where(inside, flat, needed[0]))
+    return _combine_picks([np.where(inside[k], per_cell[position[k]], np.nan) for k in range(4)], reduce)
+
+
+def _place_arrows(points: pd.DataFrame, rivers: list, arrow_cells: np.ndarray, is_wet, surface_flat: np.ndarray,
+                  grid: dict, cell: float) -> list:
+    """
+    The flow arrows of a level, per level of detail (ARROW_SPACING_M): [column, row, height, angle in
+    radians from east] at every spacing along each river, where the arrow cell of the nearest
+    centreline point is wet (is_wet(flat cell index)). surface_flat: the water surface per
+    computation cell (flattened); the height is that surface plus the terrain offset there.
+
+    Robin, 2026-12-09: the terrain offsets of all arrows are looked up in one terrain_height_offset
+    call. It was one call per arrow, each converting a single point (428 calls, ~4.7 s of a 17.8 s
+    level). The offset of a point does not depend on the other points of a call, so the arrows are
+    the same (tests/test_arrow_offsets.py, tests/reference_levels.json).
+    """
+    transform = grid["transform"]
+    candidates = []  # (level of detail, flat cell, centreline index, x, y)
+    for level, spacing in enumerate(ARROW_SPACING_M):
+        for river in rivers:
+            rows_r = np.flatnonzero((points["river"] == river).to_numpy())
+            s = points["s_m"].to_numpy()[rows_r]
+            for target in np.arange(spacing / 2.0, s[-1], spacing):
+                index = rows_r[int(np.argmin(np.abs(s - target)))]
+                flat = arrow_cells[index]
+                if flat < 0 or not is_wet(flat):
+                    continue
+                r, c = divmod(int(flat), grid["shape"][1])
+                candidates.append((level, flat, index, transform.c + (c + 0.5) * transform.a, transform.f + (r + 0.5) * transform.e))
+    arrows = [[] for _ in ARROW_SPACING_M]
+    if not candidates:
+        return arrows
+    offsets = terrain_height_offset(np.array([item[3] for item in candidates]), np.array([item[4] for item in candidates]), grid["crs"])
+    for (level, flat, index, x, y), offset in zip(candidates, offsets):
+        arrows[level].append([
+            round((x - transform.c) / cell, 3), round((transform.f - y) / cell, 3),
+            round(float(surface_flat[flat]) + float(offset), 3),
+            round(float(np.arctan2(points["dy"].iat[index], points["dx"].iat[index])), 4),
+        ])
+    return arrows
 
 
 def _mesh(key, computed: dict, area: dict | None = None) -> dict:
@@ -614,22 +821,23 @@ def _mesh(key, computed: dict, area: dict | None = None) -> dict:
         for dr in (0, 1):
             for dc in (0, 1):
                 used[dr: dr + rows, dc: dc + cols] |= layer_cells
-        # Channel: the highest, so the water stays above the terrain; floodplain: the mean WSE.
-        height = _node_values(np.where(own, surface, np.nan), factor, rows, cols, "max" if in_channel else "mean")
-        depth = _node_values(np.where(own, computed["depth"], np.nan), factor, rows, cols, "mean")
-        speed = _node_values(np.where(own, computed["speed"], np.nan), factor, rows, cols, "mean")
-
         node = used.ravel()
+        node_row, node_col = np.divmod(np.flatnonzero(node), cols + 1)
+        # Channel: the highest, so the water stays above the terrain; floodplain: the mean WSE.
+        # Robin, 2026-12-09: at the drawn nodes only (_node_values_at; was the whole grid, same values).
+        height = _node_values_at(surface, own, factor, rows, cols, "max" if in_channel else "mean", node_row, node_col)
+        depth = _node_values_at(computed["depth"], own, factor, rows, cols, "mean", node_row, node_col)
+        speed = _node_values_at(computed["speed"], own, factor, rows, cols, "mean", node_row, node_col)
+
         node_owner = owner.ravel()[node]
         has_owner = node_owner >= 0
         safe_owner = np.where(has_owner, node_owner, 0)
-        node_speed = np.nan_to_num(speed.ravel()[node], nan=0.0)
+        node_speed = np.nan_to_num(speed, nan=0.0)
         dx = np.where(has_owner, points["dx"].to_numpy()[safe_owner], 0.0)
         dy = np.where(has_owner, points["dy"].to_numpy()[safe_owner], 0.0)
         flow = np.column_stack([node_speed * dx, node_speed * dy]) * 1000.0
         # Every drawn cell holds a corridor cell of its layer, so each node of it has a height.
-        node_row, node_col = np.divmod(np.flatnonzero(node), cols + 1)
-        node_height = height.ravel()[node] + terrain_height_offset(
+        node_height = height + terrain_height_offset(
             grid["transform"].c + node_col * mesh["cell_m"], grid["transform"].f - node_row * mesh["cell_m"], grid["crs"]
         )
         layers.append({
@@ -638,35 +846,14 @@ def _mesh(key, computed: dict, area: dict | None = None) -> dict:
                if layer_cells.sum() * 32 < layer_cells.size else {"cells": _b64(np.packbits(layer_cells.ravel()))}),
             "height": _b64(node_height.astype("<f4")),
             "flow": _b64(np.clip(np.round(flow), -32767, 32767).astype("<i2")),
-            "depth": _b64(np.clip(np.round(np.nan_to_num(depth.ravel()[node], nan=0.0) * 100.0), 0, 65535).astype("<u2")),
+            "depth": _b64(np.clip(np.round(np.nan_to_num(depth, nan=0.0) * 100.0), 0, 65535).astype("<u2")),
             "km": _b64(np.clip(np.round(np.where(has_owner, points["river_km"].to_numpy()[safe_owner], 0.0) * 100.0), 0, 65535).astype("<u2")),
             "river": _b64(np.where(has_owner, river_index[safe_owner], 255).astype("u1")),
         })
 
-    arrows = []
-    flat_surface = surface.ravel()
     flat_wet = wet.ravel()
-    cell = mesh["cell_m"]
+    arrows = _place_arrows(points, rivers, area["arrow_cells"], lambda flat: flat_wet[flat], surface.ravel(), grid, mesh["cell_m"])
     transform = grid["transform"]
-    for spacing in ARROW_SPACING_M:
-        level_arrows = []
-        for river in rivers:
-            rows_r = np.flatnonzero((points["river"] == river).to_numpy())
-            s = points["s_m"].to_numpy()[rows_r]
-            for target in np.arange(spacing / 2.0, s[-1], spacing):
-                index = rows_r[int(np.argmin(np.abs(s - target)))]
-                flat = area["arrow_cells"][index]
-                if flat < 0 or not flat_wet[flat]:
-                    continue
-                r, c = divmod(int(flat), grid["shape"][1])
-                x = transform.c + (c + 0.5) * transform.a
-                y = transform.f + (r + 0.5) * transform.e
-                level_arrows.append([
-                    round((x - transform.c) / cell, 3), round((transform.f - y) / cell, 3),
-                    round(float(flat_surface[flat]) + float(terrain_height_offset(np.array([x]), np.array([y]), grid["crs"])[0]), 3),
-                    round(float(np.arctan2(points["dy"].iat[index], points["dx"].iat[index])), 4),
-                ])
-        arrows.append(level_arrows)
 
     wet_speed = computed["speed"][wet]
     return {

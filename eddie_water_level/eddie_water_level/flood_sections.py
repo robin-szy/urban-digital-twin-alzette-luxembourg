@@ -62,11 +62,11 @@ from shapely.geometry import LineString, MultiPolygon, Polygon, shape
 from shapely.prepared import prep
 
 from eddie_water_level.flood_grid import (
-    ARROW_SPACING_M,
     LEVEL_CACHE_SIZE,
     MANNING_N,
     MIN_SLOPE,
     SLOPE_SMOOTHING_M,
+    _place_arrows,
     centreline,
     corridor,
     dem_grid,
@@ -502,33 +502,13 @@ def _mesh(key, computed: dict) -> dict:
     flow = static["direction"] * speed[:, None] * 1000.0
 
     # Arrows along the centreline, on the channel cell next to it, at the surface there.
+    # Robin, 2026-12-09: placed by flood_grid._place_arrows, with one terrain offset lookup for all
+    # arrows (was one per arrow); same arrows (tests/test_arrow_offsets.py).
     grid = dem_grid()
     transform = grid["transform"]
-    cell = mesh_grid()["cell_m"]
-    points = centreline()
-    arrow_cells = corridor(None)["arrow_cells"]
     surface = computed["surface"].ravel()
-    arrows = []
-    for spacing in ARROW_SPACING_M:
-        level_arrows = []
-        for river in mesh_grid()["rivers"]:
-            rows_r = np.flatnonzero((points["river"] == river).to_numpy())
-            s = points["s_m"].to_numpy()[rows_r]
-            for target in np.arange(spacing / 2.0, s[-1], spacing):
-                index = rows_r[int(np.argmin(np.abs(s - target)))]
-                flat = arrow_cells[index]
-                if flat < 0 or not np.isfinite(surface[flat]):
-                    continue
-                r, c = divmod(int(flat), grid["shape"][1])
-                x = transform.c + (c + 0.5) * transform.a
-                y = transform.f + (r + 0.5) * transform.e
-                offset = float(terrain_height_offset(np.array([x]), np.array([y]), grid["crs"])[0])
-                level_arrows.append([
-                    round((x - transform.c) / cell, 3), round((transform.f - y) / cell, 3),
-                    round(float(surface[flat]) + offset, 3),
-                    round(float(np.arctan2(points["dy"].iat[index], points["dx"].iat[index])), 4),
-                ])
-        arrows.append(level_arrows)
+    arrows = _place_arrows(centreline(), mesh_grid()["rivers"], corridor(None)["arrow_cells"],
+                           lambda flat: np.isfinite(surface[flat]), surface, grid, mesh_grid()["cell_m"])
 
     wet_speed = speed[depth > 0]
     return {

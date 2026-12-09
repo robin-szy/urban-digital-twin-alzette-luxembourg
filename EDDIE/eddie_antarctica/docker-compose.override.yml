@@ -82,6 +82,9 @@ services:
       - REM_CACHE_DIR=/app/data/rem
       # Smallest water rise (m) above the REM base surface, so the channel stays filled at low stages
       - REM_MIN_RISE_M=${REM_MIN_RISE_M:-0.15}
+      # Drawn water levels saved here (one gzip per level, a subfolder per data/settings stamp; old
+      # stamps removed automatically); empty disables it. See flood_grid.LEVEL_MESH_VERSION.
+      - WATER_LEVEL_MESH_CACHE_DIR=${WATER_LEVEL_MESH_CACHE_DIR-/stored_data/water_level_mesh_cache}
       # Height in metres given to the 3D buildings without height data
       - BUILDING_HEIGHT_M=${BUILDING_HEIGHT_M:-10}
 
