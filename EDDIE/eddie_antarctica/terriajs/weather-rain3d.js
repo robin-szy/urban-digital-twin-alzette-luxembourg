@@ -36,12 +36,18 @@
   // drops per km2 and mm/h, falling from 2.5 km: about one drop per km2 in the last 100 m), so it
   // only "rains up". Under NEAR_MAX_EYE_M, short drops also fall from NEAR_FALL_M within
   // NEAR_RADIUS_M of the camera, as many as the rain of the cell under it asks for.
-  var NEAR_RADIUS_M = 350;
-  var NEAR_FALL_M = 150;
-  var NEAR_MAX_DROPS = 8000;
-  var NEAR_FULL_MM = 8; // all the near drops fall at this rain (mm/h) and above
+  // 2026-12-10, second version (asked on the twin: heavy rain looked light in the street, and the
+  // map slowed down): more drops, denser near the camera, from 80 m, longer and brighter streaks
+  // in heavy rain, all of them only at 30 mm/h (it was 8: heavy rain looked like moderate rain);
+  // the terrain under them read on a 9 x 9 grid (81 lookups instead of one per drop, which made
+  // every rebuild slow while the camera moved).
+  var NEAR_RADIUS_M = 300;
+  var NEAR_FALL_M = 80;
+  var NEAR_MAX_DROPS = 15000;
+  var NEAR_FULL_MM = 30; // all the near drops fall at this rain (mm/h) and above
   var NEAR_MAX_EYE_M = 1500;
-  var NEAR_MOVE_M = 120; // built again around the camera once it moved this far
+  var NEAR_MOVE_M = 100; // built again around the camera once it moved this far
+  var NEAR_GRID = 9;
   var MIN_MM = 0.1; // the legend's "dry" limit
   var DEFAULT_GROUND_M = 300; // ellipsoid height of the basin when the terrain is not loaded yet
   var LIVE_HOURS = 3;
@@ -851,8 +857,8 @@
     "  float tail = floor(dropInfo.x / 2.0);",
     "  float side = mod(dropInfo.x, 2.0) * 2.0 - 1.0;",
     "  float size = log2(1.0 + max(mm, 0.0));",
-    "  float len = clamp(3.0 + 2.5 * size, 3.0, 12.0);",
-    "  float width = clamp(1.0 + 0.4 * size, 1.0, 2.5);",
+    "  float len = clamp(2.0 + 4.0 * size, 2.0, 25.0);",
+    "  float width = clamp(1.0 + 0.35 * size, 1.0, 3.0);",
     "  vec4 base = czm_computePosition();",
     "  vec3 world = position3DHigh + position3DLow;",
     "  vec3 up = normalize(vec3(world.x, world.y, world.z / (1.0 - 6.69437999014e-3)));",
@@ -871,7 +877,7 @@
     "  vec4 p = tail > 0.5 ? t : h;",
     "  p.xy += vec2(-along.y, along.x) * side * 0.5 * width / half_view * p.w;",
     "  gl_Position = p;",
-    "  v_alpha = (0.30 + 0.35 * smoothstep(0.1, 10.0, mm)) * (tail > 0.5 ? 0.15 : 1.0);",
+    "  v_alpha = (0.25 + 0.5 * smoothstep(0.5, 30.0, mm)) * (tail > 0.5 ? 0.15 : 1.0);",
     "}"
   ].join("\n");
 
@@ -902,7 +908,29 @@
     }
   }
 
-  // NEAR_MAX_DROPS drops in a disc around (lon, lat), each on the terrain under it, ranked so that
+  // The terrain around (lon, lat) on a NEAR_GRID x NEAR_GRID grid over the near disc's square, for
+  // the drops to stand on (bilinear between the grid's points; `ground` where it is not loaded).
+  function nearGround(lon, lat, ground) {
+    var mPerLat = 111320, mPerLon = 111320 * Math.cos(lat * Math.PI / 180);
+    var heights = [];
+    for (var r = 0; r < NEAR_GRID; r++) {
+      for (var c = 0; c < NEAR_GRID; c++) {
+        var e = (c / (NEAR_GRID - 1) * 2 - 1) * NEAR_RADIUS_M, n = (r / (NEAR_GRID - 1) * 2 - 1) * NEAR_RADIUS_M;
+        var h = heightAt(lon + e / mPerLon, lat + n / mPerLat);
+        heights.push(h === null ? ground : h);
+      }
+    }
+    return function (east, north) {
+      var fc = (east / NEAR_RADIUS_M + 1) / 2 * (NEAR_GRID - 1), fr = (north / NEAR_RADIUS_M + 1) / 2 * (NEAR_GRID - 1);
+      var c0 = Math.max(0, Math.min(NEAR_GRID - 2, Math.floor(fc))), r0 = Math.max(0, Math.min(NEAR_GRID - 2, Math.floor(fr)));
+      var u = Math.max(0, Math.min(1, fc - c0)), v = Math.max(0, Math.min(1, fr - r0));
+      var at = function (rr, cc) { return heights[rr * NEAR_GRID + cc]; };
+      return (1 - v) * ((1 - u) * at(r0, c0) + u * at(r0, c0 + 1)) + v * ((1 - u) * at(r0 + 1, c0) + u * at(r0 + 1, c0 + 1));
+    };
+  }
+
+  // NEAR_MAX_DROPS drops around (lon, lat), denser near the camera (as many per metre of distance
+  // as far away: what the eye sees of a uniform rain), each on the terrain under it, ranked so that
   // NEAR_FULL_MM of rain shows them all; the same draws every time.
   function buildNear(Cesium, lon, lat, ground) {
     var n = NEAR_MAX_DROPS;
@@ -910,16 +938,18 @@
     var info = new Float32Array(n * 16);
     var indices = new Uint32Array(n * 6);
     var mPerLat = 111320, mPerLon = 111320 * Math.cos(lat * Math.PI / 180);
+    var terrainAt = nearGround(lon, lat, ground);
     for (var k = 0; k < n; k++) {
-      var r = NEAR_RADIUS_M * Math.sqrt(random(k * 3.17 + 0.5));
+      var r = 3 + (NEAR_RADIUS_M - 3) * random(k * 3.17 + 0.5);
       var a = 2 * Math.PI * random(k * 5.71 + 1.3);
-      var x = lon + r * Math.sin(a) / mPerLon, y = lat + r * Math.cos(a) / mPerLat;
-      var h = heightAt(x, y);
+      var east = r * Math.sin(a), north = r * Math.cos(a);
+      var x = lon + east / mPerLon, y = lat + north / mPerLat;
+      var h = terrainAt(east, north);
       var phase = random(k * 7.13 + 2.9);
-      var speed = (6 + 3 * random(k * 2.37 + 4.1)) / NEAR_FALL_M; // falls per second: 6-9 m/s
+      var speed = (7 + 2 * random(k * 2.37 + 4.1)) / NEAR_FALL_M; // falls per second: 7-9 m/s
       var rank = (k + 0.5) / n * NEAR_FULL_MM;
       for (var corner = 0; corner < 4; corner++) {
-        toEcef(x, y, h === null ? ground : h, positions, k * 12 + corner * 3);
+        toEcef(x, y, h, positions, k * 12 + corner * 3);
         info.set([corner, phase, speed, rank], k * 16 + corner * 4);
       }
       indices.set([k * 4, k * 4 + 1, k * 4 + 2, k * 4 + 1, k * 4 + 3, k * 4 + 2], k * 6);
@@ -974,7 +1004,7 @@
     }
     var mPerLat = 111320, mPerLon = 111320 * Math.cos(lat * Math.PI / 180);
     var moved = near ? Math.hypot((lon - near.lon) * mPerLon, (lat - near.lat) * mPerLat) : Infinity;
-    if (moved > NEAR_MOVE_M && Date.now() - nearBuiltAt > 500) {
+    if (moved > NEAR_MOVE_M && Date.now() - nearBuiltAt > 1000) {
       removeNear();
       near = buildNear(Cesium, lon, lat, ground);
       near.scene = scene;
