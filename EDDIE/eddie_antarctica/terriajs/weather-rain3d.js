@@ -27,7 +27,11 @@
   var BACKEND_URL = "$BACKEND_URL";
   var CLOUD_M = 2500; // cloud base above the ground (m; exaggerated, as in the prototype)
   var DROPS_PER_MM = 26; // drops per 1 km cell per mm/h (as in the prototype)
-  var MAX_DROPS = 60000;
+  var MAX_DROPS = 40000; // Lagloire, 2026-12-10: 60000 before; with the near rain, fewer far drops are enough
+  // Lagloire, 2026-12-10: the falling rain asks the map to redraw the whole scene (terrain, buildings,
+  // trees, water) at every frame; at most this many times a second (it was every frame, up to 60):
+  // without the rain the map redraws only when something changes, which is why it was so much faster.
+  var RAIN_FPS = 24;
   // Lagloire, 2026-12-10 (B): the drops carry the rain of WINDOW_HOURS hours, so a replay goes on
   // for that many hours without rebuilding them (it was rebuilt at every hour: every 2-6 s at
   // 10-30 min/s, which made the map stutter); the "blend" uniform is the time in the window, in hours.
@@ -43,7 +47,7 @@
   // every rebuild slow while the camera moved).
   var NEAR_RADIUS_M = 300;
   var NEAR_FALL_M = 80;
-  var NEAR_MAX_DROPS = 15000;
+  var NEAR_MAX_DROPS = 10000;
   var NEAR_FULL_MM = 30; // all the near drops fall at this rain (mm/h) and above
   var NEAR_MAX_EYE_M = 1500;
   var NEAR_MOVE_M = 100; // built again around the camera once it moved this far
@@ -991,6 +995,20 @@
     return (a.byCell[best] || 0) * (1 - f) + (b.byCell[best] || 0) * f;
   }
 
+  var lastCamera = null;
+
+  // True once the camera has stayed within 2 m for 400 ms.
+  function cameraStill(lon, lat, height) {
+    var now = Date.now();
+    var mPerLat = 111320, mPerLon = 111320 * Math.cos(lat * Math.PI / 180);
+    if (!lastCamera || Math.hypot((lon - lastCamera.lon) * mPerLon, (lat - lastCamera.lat) * mPerLat,
+      height - lastCamera.height) > 2) {
+      lastCamera = { lon: lon, lat: lat, height: height, since: now };
+      return false;
+    }
+    return now - lastCamera.since >= 400;
+  }
+
   function updateNear(Cesium, answer, win) {
     var carto = scene.camera.positionCartographic;
     var lon = carto.longitude * 180 / Math.PI, lat = carto.latitude * 180 / Math.PI;
@@ -1004,7 +1022,10 @@
     }
     var mPerLat = 111320, mPerLon = 111320 * Math.cos(lat * Math.PI / 180);
     var moved = near ? Math.hypot((lon - near.lon) * mPerLon, (lat - near.lat) * mPerLat) : Infinity;
-    if (moved > NEAR_MOVE_M && Date.now() - nearBuiltAt > 1000) {
+    // Built again only once the camera has stopped (still for a moment): not during a flight, when
+    // each rebuild would stop the picture for nothing.
+    var still = cameraStill(lon, lat, carto.height);
+    if (moved > NEAR_MOVE_M && still && Date.now() - nearBuiltAt > 1000) {
       removeNear();
       near = buildNear(Cesium, lon, lat, ground);
       near.scene = scene;
@@ -1730,8 +1751,11 @@
     }
   }
 
-  function animate() {
-    if (!REDUCED && (built || (near && near.drops.show))) {
+  var lastRainFrame = 0;
+
+  function animate(now) {
+    if (!REDUCED && (built || (near && near.drops.show)) && now - lastRainFrame >= 1000 / RAIN_FPS - 2) {
+      lastRainFrame = now;
       // Seconds, kept small for the shader's precision.
       var seconds = ((Date.now() - startedMs) / 1000) % 1000;
       if (built) {
