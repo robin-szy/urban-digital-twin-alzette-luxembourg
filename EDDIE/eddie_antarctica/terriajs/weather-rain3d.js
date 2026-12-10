@@ -31,6 +31,11 @@
   // The falling rain asks the map to redraw the whole scene at every frame (up to 60 a second).
   // Lagloire, 2026-12-10: capping it at 24 was tried and looked worse on the twin; back to every frame.
   var RAIN_FPS = 60;
+  // Lagloire, 2026-12-10: the drops of a 12-hour window are made for each cell's wettest hour, but
+  // only the hour shown must stay under MAX_DROPS; the window may hold up to MAX_WINDOW_DROPS.
+  // (It scaled them all so that the sum of every cell's wettest hour stayed under MAX_DROPS: on a
+  // stormy day each hour showed far fewer drops than before the window, as seen on the twin.)
+  var MAX_WINDOW_DROPS = 150000;
   // Lagloire, 2026-12-10 (B): the drops carry the rain of WINDOW_HOURS hours, so a replay goes on
   // for that many hours without rebuilding them (it was rebuilt at every hour: every 2-6 s at
   // 10-30 min/s, which made the map stutter); the "blend" uniform is the time in the window, in hours.
@@ -430,7 +435,18 @@
     if (!cells.length) {
       return null;
     }
-    var scale = Math.min(1, MAX_DROPS / total);
+    // As many drops in the busiest hour of the window as before the window (at most MAX_DROPS
+    // shown at once), and at most MAX_WINDOW_DROPS made for the whole window.
+    var busiest = 0;
+    for (var hh = 0; hh < WINDOW_HOURS; hh++) {
+      var hourTotal = 0;
+      for (var ci = 0; ci < cells.length; ci++) {
+        hourTotal += cells[ci].mm[hh] * DROPS_PER_MM * cells[ci].share;
+      }
+      busiest = Math.max(busiest, hourTotal);
+    }
+    var scale = Math.min(1, MAX_DROPS / Math.max(busiest, 1e-9));
+    scale = Math.min(scale, MAX_WINDOW_DROPS / total);
     // Where each cell's drops fall (lon, lat pairs): anywhere in a whole cell; inside the area's
     // part of a cell partly inside it (drawn again until inside, the same draws every time).
     var spots = cells.map(function (cell) {
