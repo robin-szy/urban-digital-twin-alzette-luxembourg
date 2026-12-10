@@ -1313,6 +1313,47 @@
     });
   }
 
+  // Lagloire, 2026-12-10 (the teacher's request: stand on a bridge and see it flooded): on the
+  // Stierchen, the low footbridge of the Grund (km 37.3, its deck about 2.5 m above the usual water),
+  // in the middle of its deck as the 3D bridges draw it, 1.7 m up, looking upstream along the river
+  // towards the Abbaye de Neumuenster. Replay a flood day and the water reaches the deck.
+  var ABBEY = { lon: 6.1376, lat: 49.6093 };
+
+  function standOnStierchen() {
+    var t = findTerria();
+    var scene = t && t.cesium && t.cesium.scene;
+    if (!scene) {
+      return;
+    }
+    var data = bridgesData ? Promise.resolve(bridgesData) :
+      fetch(BACKEND_URL + "/weather/bridges.json")
+        .then(function (response) { return response.ok ? response.json() : null; })
+        .catch(function () { return null; });
+    data.then(function (d) {
+      var bridge = d && (d.bridges || []).find(function (b) { return /stierchen/i.test(b.name); });
+      var deck = bridge && (d.decks || []).find(function (x) { return x.b === bridge.id; });
+      if (!deck || deck.line.length < 6) {
+        return;
+      }
+      var line = deck.line, n = line.length / 3, m = Math.floor(n / 2);
+      var lon = line[3 * m], lat = line[3 * m + 1], h = line[3 * m + 2];
+      var mPerLat = 111320, mPerLon = 111320 * Math.cos(lat * Math.PI / 180);
+      var deckHeading = Math.atan2((line[3 * n - 3] - line[0]) * mPerLon, (line[3 * n - 2] - line[1]) * mPerLat);
+      // Along the river: across the deck, on the side of the abbey.
+      var toAbbey = Math.atan2((ABBEY.lon - lon) * mPerLon, (ABBEY.lat - lat) * mPerLat);
+      var heading = [deckHeading + Math.PI / 2, deckHeading - Math.PI / 2].reduce(function (best, a) {
+        return Math.cos(a - toAbbey) > Math.cos(best - toAbbey) ? a : best;
+      });
+      var eye = [0, 0, 0];
+      toEcef(lon, lat, h + 1.7, eye, 0);
+      scene.camera.flyTo({
+        destination: { x: eye[0], y: eye[1], z: eye[2] },
+        orientation: { heading: heading, pitch: -10 * Math.PI / 180, roll: 0 },
+        duration: 3
+      });
+    });
+  }
+
   // ---------------------------------------------------------------------------------------------
   // 3D bridges (Lagloire, 2026-12-10). The twin's terrain is bare earth (the laser survey removes
   // bridges, and must: the water flows under them), so a bridge was only the aerial photo of its
@@ -1636,6 +1677,13 @@
     row.appendChild(bridgeButton("look downstream", function () { standOnRedBridge(false); }, false));
     row.appendChild(bridgeButton("by the river", standByTheRiver, false));
     box.appendChild(row);
+    var grund = document.createElement("div");
+    grund.style.marginTop = "4px";
+    grund.title = "Stand on the Stierchen, the low footbridge of the Grund (about 2.5 m above the usual water), " +
+      "looking upstream towards the Abbaye de Neumunster. Replay a flood day with the water surface on.";
+    grund.appendChild(document.createTextNode("Grund: "));
+    grund.appendChild(bridgeButton("stand on the Stierchen", standOnStierchen, true));
+    box.appendChild(grund);
     var label = document.createElement("label");
     label.style.cssText = "display:flex;align-items:center;gap:6px;margin-top:4px";
     label.title = "The bridges over the Alzette, drawn on top of the terrain (which has none: the water flows " +
