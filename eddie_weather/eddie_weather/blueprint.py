@@ -699,7 +699,8 @@ def bridges_route():
         return _error("the 3D bridges are not made yet (python -m eddie_weather.bridges)", NOT_FOUND)
     with open(bridges.DATA_FILE, encoding="utf-8") as f:
         response = Response(f.read(), mimetype="application/json")
-    response.headers["Cache-Control"] = "public, max-age=3600"
+    # Five minutes: a new bridges file reaches the browsers soon after it is published.
+    response.headers["Cache-Control"] = "public, max-age=300"
     return response
 
 

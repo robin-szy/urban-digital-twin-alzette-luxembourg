@@ -28,6 +28,20 @@
   var CLOUD_M = 2500; // cloud base above the ground (m; exaggerated, as in the prototype)
   var DROPS_PER_MM = 26; // drops per 1 km cell per mm/h (as in the prototype)
   var MAX_DROPS = 60000;
+  // Lagloire, 2026-12-10 (B): the drops carry the rain of WINDOW_HOURS hours, so a replay goes on
+  // for that many hours without rebuilding them (it was rebuilt at every hour: every 2-6 s at
+  // 10-30 min/s, which made the map stutter); the "blend" uniform is the time in the window, in hours.
+  var WINDOW_HOURS = 12;
+  // Near rain (A): seen from close to the ground, the basin's rain is far too sparse (about 26
+  // drops per km2 and mm/h, falling from 2.5 km: about one drop per km2 in the last 100 m), so it
+  // only "rains up". Under NEAR_MAX_EYE_M, short drops also fall from NEAR_FALL_M within
+  // NEAR_RADIUS_M of the camera, as many as the rain of the cell under it asks for.
+  var NEAR_RADIUS_M = 350;
+  var NEAR_FALL_M = 150;
+  var NEAR_MAX_DROPS = 8000;
+  var NEAR_FULL_MM = 8; // all the near drops fall at this rain (mm/h) and above
+  var NEAR_MAX_EYE_M = 1500;
+  var NEAR_MOVE_M = 120; // built again around the camera once it moved this far
   var MIN_MM = 0.1; // the legend's "dry" limit
   var DEFAULT_GROUND_M = 300; // ellipsoid height of the basin when the terrain is not loaded yet
   var LIVE_HOURS = 3;
@@ -158,15 +172,32 @@
   // the number of drops alone, light and moderate rain looked the same). For the WMO classes:
   //   very light 0.3 mm/h: ~155 m, 1.2 px | light 1: ~210 m, 1.6 px | moderate 5: ~350 m, 2.5 px |
   //   heavy 20: ~515 m, 3.6 px | extreme 50+: ~630 m, 4 px. Lengths are not to scale, as the heights.
+  // The rain of the window's hours (three vec4 attributes) at the time in the window.
+  var WINDOW_GLSL = [
+    "in vec4 rainA;",
+    "in vec4 rainB;",
+    "in vec4 rainC;",
+    "float hourMm(int i) {",
+    "  if (i < 4) { return i == 0 ? rainA.x : i == 1 ? rainA.y : i == 2 ? rainA.z : rainA.w; }",
+    "  if (i < 8) { return i == 4 ? rainB.x : i == 5 ? rainB.y : i == 6 ? rainB.z : rainB.w; }",
+    "  return i == 8 ? rainC.x : i == 9 ? rainC.y : i == 10 ? rainC.z : rainC.w;",
+    "}",
+    "float windowMm() {",
+    "  float pos = clamp(RAIN3D_BLEND, 0.0, 11.0);",
+    "  int i = int(floor(pos));",
+    "  return mix(hourMm(i), hourMm(min(i + 1, 11)), pos - floor(pos));",
+    "}"
+  ].join("\n");
+
   var DROP_VS = [
     "in vec3 position3DHigh;",
     "in vec3 position3DLow;",
     "in float batchId;",
     "in vec4 dropInfo;", // corner (0, 1 at the head, 2, 3 at the tail), phase, falls per second, rank (mm)
-    "in vec3 rainMm;", // the cell's rain in the two hours blended, the fall (m)
+    WINDOW_GLSL,
     "out float v_alpha;",
     "void main() {",
-    "  float mm = mix(rainMm.x, rainMm.y, RAIN3D_BLEND);",
+    "  float mm = windowMm();",
     "  if (dropInfo.w >= mm) {",
     "    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);", // outside the view: not drawn
     "    v_alpha = 0.0;",
@@ -180,7 +211,7 @@
     "  vec4 base = czm_computePosition();",
     "  vec3 world = position3DHigh + position3DLow;",
     "  vec3 up = normalize(vec3(world.x, world.y, world.z / (1.0 - 6.69437999014e-3)));",
-    "  float fall = rainMm.z;",
+    "  float fall = RAIN3D_FALL;",
     "  float head = fall * (1.0 - fract(RAIN3D_TIME * dropInfo.z + dropInfo.y));",
     "  vec4 h = czm_modelViewProjectionRelativeToEye * vec4(base.xyz + up * head, 1.0);",
     "  vec4 t = czm_modelViewProjectionRelativeToEye * vec4(base.xyz + up * min(head + len, fall), 1.0);",
@@ -224,11 +255,13 @@
     "in vec3 position3DHigh;",
     "in vec3 position3DLow;",
     "in float batchId;",
-    "in vec4 cloudInfo;", // u, v across the square, the cell's rain in the two hours
+    "in vec4 cloudInfo;", // u, v across the square
+    WINDOW_GLSL,
     "out vec4 v_cloud;",
     "void main() {",
     "  vec4 p = czm_computePosition();",
-    "  v_cloud = cloudInfo;",
+    "  float mm = windowMm();",
+    "  v_cloud = vec4(cloudInfo.xy, mm, mm);",
     "  gl_Position = czm_modelViewProjectionRelativeToEye * p;",
     "}"
   ].join("\n");
@@ -329,6 +362,16 @@
       vs.replace(/RAIN3D_TIME/g, time).replace(/RAIN3D_BLEND/g, blend);
   }
 
+  // The same for a material with the blend uniform only (the clouds).
+  function sharedBlend(material, vs) {
+    var names = Object.keys(material._uniforms || {});
+    var blend = names.find(function (n) { return /^blend_\d+$/.test(n); });
+    if (!blend) {
+      throw new Error("the map engine's material uniforms were not found");
+    }
+    return "uniform float " + blend + ";\n" + vs.replace(/RAIN3D_BLEND/g, blend);
+  }
+
   // Point in polygons (rings of [lon, lat]; holes after the outer ring), even-odd rule.
   function inside(polygons, x, y) {
     var hit = false;
@@ -346,8 +389,10 @@
     return hit;
   }
 
-  // The drops and clouds of the cells wet in hour a or b (mm per cell index).
-  function build(Cesium, data, a, b, grounds) {
+  // The drops and clouds of the cells wet in any hour of the window (up to WINDOW_HOURS hours,
+  // each with mm per cell index); a cell gets drops for its wettest hour, ranked, so fewer fall
+  // in its drier hours.
+  function build(Cesium, data, hours, grounds) {
     var lons = data.cells.lon, lats = data.cells.lat;
     var shares = data.cells.share || null; // part of each cell inside the area (2026-12-02)
     var parts = data.cells.parts || {}; // a cell partly inside: its inside part's outline
@@ -356,14 +401,18 @@
     var cells = [];
     var total = 0;
     var seen = {};
-    [a, b].forEach(function (hour) {
+    hours.forEach(function (hour) {
       hour.i.forEach(function (index) {
         if (!seen[index]) {
           seen[index] = true;
-          var peak = Math.max(a.byCell[index] || 0, b.byCell[index] || 0);
+          var mm = [];
+          for (var h = 0; h < WINDOW_HOURS; h++) {
+            mm.push(hours[Math.min(h, hours.length - 1)].byCell[index] || 0);
+          }
+          var peak = Math.max.apply(null, mm);
           var share = shares ? shares[index] : 1;
           if (peak >= MIN_MM && share > 0) {
-            cells.push({ index: index, a: a.byCell[index] || 0, b: b.byCell[index] || 0, peak: peak, share: share });
+            cells.push({ index: index, mm: mm, peak: peak, share: share });
             total += peak * DROPS_PER_MM * share;
           }
         }
@@ -399,10 +448,12 @@
 
     var dropPositions = new Float64Array(drops * 12);
     var dropInfo = new Float32Array(drops * 16);
-    var dropRain = new Float32Array(drops * 12);
+    var dropRain = [new Float32Array(drops * 16), new Float32Array(drops * 16), new Float32Array(drops * 16)];
     var dropIndices = new Uint32Array(drops * 6);
     var cloudPositions = new Float64Array(cells.length * 12);
     var cloudInfo = new Float32Array(cells.length * 16);
+    var cloudRain = [new Float32Array(cells.length * 16), new Float32Array(cells.length * 16),
+      new Float32Array(cells.length * 16)];
     var cloudIndices = new Uint32Array(cells.length * 6);
     var d = 0;
     cells.forEach(function (cell, c) {
@@ -424,7 +475,9 @@
         for (var corner = 0; corner < 4; corner++) {
           toEcef(x, y, ground, dropPositions, d * 12 + corner * 3);
           dropInfo.set([corner, phase, speed, rank], d * 16 + corner * 4);
-          dropRain.set([cell.a, cell.b, CLOUD_M], d * 12 + corner * 3);
+          for (var q = 0; q < 3; q++) {
+            dropRain[q].set(cell.mm.slice(4 * q, 4 * q + 4), d * 16 + corner * 4);
+          }
         }
         dropIndices.set([d * 4, d * 4 + 1, d * 4 + 2, d * 4 + 1, d * 4 + 3, d * 4 + 2], d * 6);
       }
@@ -439,7 +492,10 @@
       var corners = [[-1, -1, 0, 0], [1, -1, 1, 0], [1, 1, 1, 1], [-1, 1, 0, 1]];
       corners.forEach(function (corner, j) {
         toEcef(cx + corner[0] * half * dLon, cy + corner[1] * half * dLat, height, cloudPositions, c * 12 + j * 3);
-        cloudInfo.set([corner[2], corner[3], cell.a, cell.b], c * 16 + j * 4);
+        cloudInfo.set([corner[2], corner[3], 0, 0], c * 16 + j * 4);
+        for (var q = 0; q < 3; q++) {
+          cloudRain[q].set(cell.mm.slice(4 * q, 4 * q + 4), c * 16 + j * 4);
+        }
       });
       cloudIndices.set([c * 4, c * 4 + 1, c * 4 + 2, c * 4, c * 4 + 2, c * 4 + 3], c * 6);
     });
@@ -448,7 +504,7 @@
       fabric: { uniforms: { time: 0.0, blend: 0.0 }, source: DROP_MATERIAL },
       translucent: true
     });
-    var dropVs = sharedUniforms(dropMaterial, DROP_VS);
+    var dropVs = sharedUniforms(dropMaterial, DROP_VS.replace(/RAIN3D_FALL/g, CLOUD_M.toFixed(1)));
     var cloudMaterial = new Cesium.Material({
       fabric: { uniforms: { blend: 0.0 }, source: CLOUD_MATERIAL },
       translucent: true
@@ -457,12 +513,17 @@
       drops: primitive(Cesium, {
         position: attribute(dropPositions, 3, true),
         dropInfo: attribute(dropInfo, 4),
-        rainMm: attribute(dropRain, 3)
+        rainA: attribute(dropRain[0], 4),
+        rainB: attribute(dropRain[1], 4),
+        rainC: attribute(dropRain[2], 4)
       }, dropIndices, dropPositions, 4 /* TRIANGLES */, dropMaterial, dropVs, DROP_FS),
       clouds: primitive(Cesium, {
         position: attribute(cloudPositions, 3, true),
-        cloudInfo: attribute(cloudInfo, 4)
-      }, cloudIndices, cloudPositions, 4 /* TRIANGLES */, cloudMaterial, CLOUD_VS, CLOUD_FS),
+        cloudInfo: attribute(cloudInfo, 4),
+        rainA: attribute(cloudRain[0], 4),
+        rainB: attribute(cloudRain[1], 4),
+        rainC: attribute(cloudRain[2], 4)
+      }, cloudIndices, cloudPositions, 4 /* TRIANGLES */, cloudMaterial, sharedBlend(cloudMaterial, CLOUD_VS), CLOUD_FS),
       dropMaterial: dropMaterial,
       cloudMaterial: cloudMaterial,
       drops_count: drops,
@@ -693,6 +754,42 @@
     return { a: a, b: b, blend: Math.max(0, Math.min(1, t - i)) };
   }
 
+  // The window of hours the drops carry (B): the hour now and the next ones, WINDOW_HOURS in all,
+  // kept while the clock stays inside it (`current`: the window built, or null). An hour without
+  // usable rain takes the nearest usable one of the window (as the two hours blended did), else dry.
+  function windowAt(answer, ms, current) {
+    if (answer.live) {
+      var usableHours = answer.hours.filter(usable);
+      var newest = usableHours[usableHours.length - 1];
+      return { key: answer.query + "|live|" + newest.time, query: answer.query, start: 0, hours: [newest], pos: 0 };
+    }
+    var all = answer.hours;
+    var t = (ms - answer.startMs) / 3600000 - 0.5;
+    var i = Math.max(0, Math.min(all.length - 1, Math.floor(t)));
+    var start = i;
+    if (current && current.query === answer.query && i >= current.start &&
+        Math.min(i + 1, all.length - 1) <= current.start + WINDOW_HOURS - 1) {
+      start = current.start;
+    }
+    var raw = all.slice(start, start + WINDOW_HOURS);
+    var hours = raw.map(function (hour, k) {
+      if (usable(hour)) {
+        return hour;
+      }
+      for (var step = 1; step < raw.length; step++) {
+        var near = [raw[k - step], raw[k + step]].find(function (h) { return h && usable(h); });
+        if (near) {
+          return near;
+        }
+      }
+      return { i: [], mm: [], byCell: {}, time: hour.time, ms: hour.ms };
+    });
+    return {
+      key: answer.query + "|" + start, query: answer.query, start: start, hours: hours,
+      pos: Math.max(0, Math.min(hours.length - 1, t - start))
+    };
+  }
+
   // ---------------------------------------------------------------------------------------------
   // The scene
   // ---------------------------------------------------------------------------------------------
@@ -733,6 +830,166 @@
     }
     groundMissing++;
     return DEFAULT_GROUND_M;
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Near rain (A): short drops around the camera when it is close to the ground.
+  // ---------------------------------------------------------------------------------------------
+  var NEAR_VS = [
+    "in vec3 position3DHigh;",
+    "in vec3 position3DLow;",
+    "in float batchId;",
+    "in vec4 dropInfo;", // corner, phase, falls per second, rank (mm)
+    "out float v_alpha;",
+    "void main() {",
+    "  float mm = RAIN3D_BLEND;", // the rain of the cell under the camera, now
+    "  if (dropInfo.w >= mm) {",
+    "    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);",
+    "    v_alpha = 0.0;",
+    "    return;",
+    "  }",
+    "  float tail = floor(dropInfo.x / 2.0);",
+    "  float side = mod(dropInfo.x, 2.0) * 2.0 - 1.0;",
+    "  float size = log2(1.0 + max(mm, 0.0));",
+    "  float len = clamp(3.0 + 2.5 * size, 3.0, 12.0);",
+    "  float width = clamp(1.0 + 0.4 * size, 1.0, 2.5);",
+    "  vec4 base = czm_computePosition();",
+    "  vec3 world = position3DHigh + position3DLow;",
+    "  vec3 up = normalize(vec3(world.x, world.y, world.z / (1.0 - 6.69437999014e-3)));",
+    "  float fall = RAIN3D_FALL;",
+    "  float head = fall * (1.0 - fract(RAIN3D_TIME * dropInfo.z + dropInfo.y));",
+    "  vec4 h = czm_modelViewProjectionRelativeToEye * vec4(base.xyz + up * head, 1.0);",
+    "  vec4 t = czm_modelViewProjectionRelativeToEye * vec4(base.xyz + up * min(head + len, fall), 1.0);",
+    "  if (h.w <= 0.0 || t.w <= 0.0) {",
+    "    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);",
+    "    v_alpha = 0.0;",
+    "    return;",
+    "  }",
+    "  vec2 half_view = czm_viewport.zw * 0.5;",
+    "  vec2 along = t.xy / t.w * half_view - h.xy / h.w * half_view;",
+    "  along = length(along) > 0.0001 ? normalize(along) : vec2(0.0, 1.0);",
+    "  vec4 p = tail > 0.5 ? t : h;",
+    "  p.xy += vec2(-along.y, along.x) * side * 0.5 * width / half_view * p.w;",
+    "  gl_Position = p;",
+    "  v_alpha = (0.30 + 0.35 * smoothstep(0.1, 10.0, mm)) * (tail > 0.5 ? 0.15 : 1.0);",
+    "}"
+  ].join("\n");
+
+  var near = null; // { drops, material, lon, lat, scene }
+  var nearBuiltAt = 0;
+
+  function removeNear() {
+    if (near && near.scene && !near.scene.isDestroyed()) {
+      near.scene.primitives.remove(near.drops);
+      repaint();
+    }
+    near = null;
+  }
+
+  function hideAll() {
+    remove();
+    removeNear();
+  }
+
+  function heightAt(lon, lat) {
+    try {
+      var h = scene.globe && scene.globe.getHeight({
+        longitude: lon * Math.PI / 180, latitude: lat * Math.PI / 180, height: 0
+      });
+      return typeof h === "number" && isFinite(h) ? h : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  // NEAR_MAX_DROPS drops in a disc around (lon, lat), each on the terrain under it, ranked so that
+  // NEAR_FULL_MM of rain shows them all; the same draws every time.
+  function buildNear(Cesium, lon, lat, ground) {
+    var n = NEAR_MAX_DROPS;
+    var positions = new Float64Array(n * 12);
+    var info = new Float32Array(n * 16);
+    var indices = new Uint32Array(n * 6);
+    var mPerLat = 111320, mPerLon = 111320 * Math.cos(lat * Math.PI / 180);
+    for (var k = 0; k < n; k++) {
+      var r = NEAR_RADIUS_M * Math.sqrt(random(k * 3.17 + 0.5));
+      var a = 2 * Math.PI * random(k * 5.71 + 1.3);
+      var x = lon + r * Math.sin(a) / mPerLon, y = lat + r * Math.cos(a) / mPerLat;
+      var h = heightAt(x, y);
+      var phase = random(k * 7.13 + 2.9);
+      var speed = (6 + 3 * random(k * 2.37 + 4.1)) / NEAR_FALL_M; // falls per second: 6-9 m/s
+      var rank = (k + 0.5) / n * NEAR_FULL_MM;
+      for (var corner = 0; corner < 4; corner++) {
+        toEcef(x, y, h === null ? ground : h, positions, k * 12 + corner * 3);
+        info.set([corner, phase, speed, rank], k * 16 + corner * 4);
+      }
+      indices.set([k * 4, k * 4 + 1, k * 4 + 2, k * 4 + 1, k * 4 + 3, k * 4 + 2], k * 6);
+    }
+    var material = new Cesium.Material({
+      fabric: { uniforms: { time: 0.0, blend: 0.0 }, source: DROP_MATERIAL },
+      translucent: true
+    });
+    var vs = sharedUniforms(material, NEAR_VS.replace(/RAIN3D_FALL/g, NEAR_FALL_M.toFixed(1)));
+    return {
+      drops: primitive(Cesium, { position: attribute(positions, 3, true), dropInfo: attribute(info, 4) },
+        indices, positions, 4 /* TRIANGLES */, material, vs, DROP_FS),
+      material: material,
+      lon: lon,
+      lat: lat
+    };
+  }
+
+  // The rain (mm/h) of the area's cell under a point at the window's time, 0 outside the area.
+  function rainUnder(answer, win, lon, lat) {
+    var lons = answer.cells.lon, lats = answer.cells.lat;
+    var shares = answer.cells.share || null;
+    var spacing = answer.spacing_km || 1;
+    var best = -1, bestD = Infinity;
+    var kx = Math.cos(lat * Math.PI / 180);
+    for (var i = 0; i < lons.length; i++) {
+      var dx = (lons[i] - lon) * kx, dy = lats[i] - lat;
+      var d = dx * dx + dy * dy;
+      if (d < bestD) {
+        bestD = d;
+        best = i;
+      }
+    }
+    if (best < 0 || Math.sqrt(bestD) * 111.2 > 0.75 * spacing || (shares && !(shares[best] > 0))) {
+      return 0;
+    }
+    var i0 = Math.floor(win.pos), f = win.pos - i0;
+    var a = win.hours[i0], b = win.hours[Math.min(i0 + 1, win.hours.length - 1)];
+    return (a.byCell[best] || 0) * (1 - f) + (b.byCell[best] || 0) * f;
+  }
+
+  function updateNear(Cesium, answer, win) {
+    var carto = scene.camera.positionCartographic;
+    var lon = carto.longitude * 180 / Math.PI, lat = carto.latitude * 180 / Math.PI;
+    var ground = heightAt(lon, lat);
+    if (ground === null || carto.height - ground > NEAR_MAX_EYE_M) {
+      if (near && near.drops.show) {
+        near.drops.show = false;
+        repaint();
+      }
+      return;
+    }
+    var mPerLat = 111320, mPerLon = 111320 * Math.cos(lat * Math.PI / 180);
+    var moved = near ? Math.hypot((lon - near.lon) * mPerLon, (lat - near.lat) * mPerLat) : Infinity;
+    if (moved > NEAR_MOVE_M && Date.now() - nearBuiltAt > 500) {
+      removeNear();
+      near = buildNear(Cesium, lon, lat, ground);
+      near.scene = scene;
+      scene.primitives.add(near.drops);
+      nearBuiltAt = Date.now();
+    }
+    if (!near) {
+      return;
+    }
+    var mm = rainUnder(answer, win, lon, lat);
+    if (!near.drops.show || Math.abs(near.material.uniforms.blend - mm) > 0.01) {
+      near.drops.show = true;
+      near.material.uniforms.blend = mm;
+      repaint();
+    }
   }
 
   function className(mm) {
@@ -1344,7 +1601,7 @@
     var Cesium = cesiumClasses();
     var currentScene = t && t.cesium && t.cesium.scene;
     if (currentScene !== scene) {
-      remove();
+      hideAll();
       scene = currentScene || null;
       groundCache = {};
     }
@@ -1357,17 +1614,17 @@
       prefetchReplay(state);
     }
     if (!state.layers.rain) {
-      remove();
+      hideAll();
       note(enabled ? "Falling rain: shown with the rain layer, on the 3D map." : "Falling rain: off.");
       return;
     }
     if (!enabled) {
-      remove();
+      hideAll();
       note("Falling rain: off.");
       return;
     }
     if (!scene || scene.mode !== 3) {
-      remove();
+      hideAll();
       note("Falling rain: switch the map to 3D to see the rain fall.");
       return;
     }
@@ -1382,42 +1639,50 @@
       return;
     }
     if (answer.empty) {
-      remove();
+      hideAll();
       note("Falling rain: " + answer.message);
       return;
     }
-    var pair = hoursAt(answer, clock ? clock.current : Date.now());
+    var ms = clock ? clock.current : Date.now();
+    var pair = hoursAt(answer, ms);
     if (!pair) {
-      remove();
+      hideAll();
       note("Falling rain: no rain stored for this time yet (stations: last 366 days; model rain: the years the backfill has reached).");
       return;
     }
-    var key = answer.query + "|" + pair.a.time + "|" + pair.b.time;
+    // B: built again only when the clock leaves the window of hours the drops carry, or to place
+    // them on the terrain once it has loaded - but not while a replay plays fast (then at the next
+    // window, which reads the heights loaded meanwhile).
+    var win = windowAt(answer, ms, built && built.window);
+    var key = win.key;
     if (key !== shown) {
       refines = 0;
     }
-    var refine = groundMissing > 0 && refines < 5 && Date.now() > refineAt;
+    var fast = clock && clock.playing && Math.abs(clock.multiplier || 1) > 60;
+    var refine = !fast && groundMissing > 0 && refines < 5 && Date.now() > refineAt;
     if (key !== shown || refine) {
       refines += key === shown ? 1 : 0;
       remove();
       groundMissing = 0;
-      var next = build(Cesium, answer, pair.a, pair.b, groundOf);
+      var next = build(Cesium, answer, win.hours, groundOf);
       if (next) {
         scene.primitives.add(next.drops);
         scene.primitives.add(next.clouds);
         built = next;
+        built.window = { query: win.query, start: win.start };
         built.dropMaterial.uniforms.blend = -1; // set below, with a repaint
       }
       shown = key;
       // The terrain may not be loaded yet: build again later with its heights.
       refineAt = Date.now() + 3000;
     }
-    if (built && built.dropMaterial.uniforms.blend !== pair.blend) {
-      built.dropMaterial.uniforms.blend = pair.blend;
-      built.cloudMaterial.uniforms.blend = pair.blend;
+    if (built && built.dropMaterial.uniforms.blend !== win.pos) {
+      built.dropMaterial.uniforms.blend = win.pos;
+      built.cloudMaterial.uniforms.blend = win.pos;
       built.dropMaterial.uniforms.time = REDUCED ? 0.37 : built.dropMaterial.uniforms.time;
       repaint();
     }
+    updateNear(Cesium, answer, win);
     note(describe(pair, answer));
     showGround(pair.blend < 0.5 ? pair.a.ms : pair.b.ms);
     showRiver(pair.blend < 0.5 ? pair.a.ms : pair.b.ms);
@@ -1436,9 +1701,15 @@
   }
 
   function animate() {
-    if (built && !REDUCED) {
+    if (!REDUCED && (built || (near && near.drops.show))) {
       // Seconds, kept small for the shader's precision.
-      built.dropMaterial.uniforms.time = ((Date.now() - startedMs) / 1000) % 1000;
+      var seconds = ((Date.now() - startedMs) / 1000) % 1000;
+      if (built) {
+        built.dropMaterial.uniforms.time = seconds;
+      }
+      if (near) {
+        near.material.uniforms.time = seconds;
+      }
       repaint();
     }
     window.requestAnimationFrame(animate);
@@ -1742,9 +2013,10 @@
         // Stopped until the page is reloaded: the rest of the twin goes on without it.
         broken = true;
         try {
-          remove();
+          hideAll();
         } catch (e) {
           built = null;
+          near = null;
         }
         note("Falling rain: stopped after an error (" + error.message + ").");
         if (window.console) {
@@ -1762,6 +2034,7 @@
       return {
         enabled: enabled, note: lastNote, drops: built ? built.drops_count : 0,
         cells: built ? built.cells_count : 0, hours: shown,
+        near: near ? { shown: !!near.drops.show, mm: near.material.uniforms.blend } : null,
         bridges: { on: bridgesOn, note: bridgesNote, drawn: bridgesBuilt ? bridgesBuilt.count : 0 }
       };
     }
