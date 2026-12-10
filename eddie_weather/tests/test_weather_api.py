@@ -465,3 +465,14 @@ def test_flood_trials_start_for_tuned_gauges_and_show_in_the_status(client, monk
         db.delete_trial(conn, 5)
         conn.execute(db.models_table.delete())
 
+
+
+def test_the_3d_bridges_are_served_as_stored(client, monkeypatch, tmp_path):
+    from eddie_weather import bridges
+
+    monkeypatch.setattr(bridges, "DATA_FILE", tmp_path / "bridges_3d.json")
+    assert client.get("/weather/bridges.json").status_code == 404
+    (tmp_path / "bridges_3d.json").write_text('{"bridges": [], "decks": []}', encoding="utf-8")
+    response = client.get("/weather/bridges.json")
+    assert response.status_code == 200 and response.get_json() == {"bridges": [], "decks": []}
+    assert "max-age" in response.headers["Cache-Control"]

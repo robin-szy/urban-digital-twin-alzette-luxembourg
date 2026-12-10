@@ -895,15 +895,7 @@
     if (!scene) {
       return;
     }
-    var gauge = bridgeGauge ? Promise.resolve(bridgeGauge) :
-      fetch(BACKEND_URL + "/water-level/gauges.json")
-        .then(function (response) { return response.ok ? response.json() : { gauges: [] }; })
-        .then(function (data) {
-          bridgeGauge = (data.gauges || []).find(function (g) { return /pfaffenthal/i.test(g.name); }) || null;
-          return bridgeGauge;
-        })
-        .catch(function () { return null; });
-    gauge.then(function (g) {
+    pfaffenthalGauge().then(function (g) {
       // Without the gauge: the lowest terrain around the mid-span is the valley floor.
       var river = g ? g.height_m : lowestAround(scene, RED_BRIDGE.lon, RED_BRIDGE.lat);
       if (typeof river !== "number" || !isFinite(river)) {
@@ -941,24 +933,402 @@
     return lowest;
   }
 
+  function pfaffenthalGauge() {
+    return bridgeGauge ? Promise.resolve(bridgeGauge) :
+      fetch(BACKEND_URL + "/water-level/gauges.json")
+        .then(function (response) { return response.ok ? response.json() : { gauges: [] }; })
+        .then(function (data) {
+          bridgeGauge = (data.gauges || []).find(function (g) { return /pfaffenthal/i.test(g.name); }) || null;
+          return bridgeGauge;
+        })
+        .catch(function () { return null; });
+  }
+
+  // Lagloire, 2026-12-10: by the river in Pfaffenthal, at the gauge 250 m upstream of the Red Bridge,
+  // a few metres up the bank, looking downstream at the bridge: from here a rise of the water is seen
+  // against the banks and the houses (from the deck, 74 m up, a 2 m rise looks small).
+  function standByTheRiver() {
+    var t = findTerria();
+    var scene = t && t.cesium && t.cesium.scene;
+    if (!scene) {
+      return;
+    }
+    pfaffenthalGauge().then(function (g) {
+      if (!g || typeof g.lon !== "number") {
+        return;
+      }
+      var mPerLat = 111320, mPerLon = 111320 * Math.cos(g.lat * Math.PI / 180);
+      // To the bank: the side whose ground is lower 8 m away (more open), the eye 1.7 m above it.
+      var best = null;
+      [90, -90].forEach(function (turn) {
+        var a = (g.heading_deg + turn) * Math.PI / 180;
+        var lon = g.lon + 8 * Math.sin(a) / mPerLon, lat = g.lat + 8 * Math.cos(a) / mPerLat;
+        var h;
+        try {
+          h = scene.globe.getHeight({ longitude: lon * Math.PI / 180, latitude: lat * Math.PI / 180, height: 0 });
+        } catch (e) {
+          h = undefined;
+        }
+        if (typeof h !== "number" || !isFinite(h)) {
+          h = g.height_m + 2;
+        }
+        if (!best || h < best.h) {
+          best = { lon: lon, lat: lat, h: h };
+        }
+      });
+      var east = (RED_BRIDGE.lon - best.lon) * mPerLon, north = (RED_BRIDGE.lat - best.lat) * mPerLat;
+      var eye = [0, 0, 0];
+      toEcef(best.lon, best.lat, Math.max(best.h + 1.7, g.height_m + 3), eye, 0);
+      scene.camera.flyTo({
+        destination: { x: eye[0], y: eye[1], z: eye[2] },
+        orientation: { heading: Math.atan2(east, north), pitch: 8 * Math.PI / 180, roll: 0 },
+        duration: 3
+      });
+    });
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // 3D bridges (Lagloire, 2026-12-10). The twin's terrain is bare earth (the laser survey removes
+  // bridges, and must: the water flows under them), so a bridge was only the aerial photo of its
+  // deck lying on the valley floor. GET /weather/bridges.json (eddie_weather.bridges) gives the
+  // bridges over the Alzette found in OpenStreetMap: decks at the height of the roads at both ends,
+  // piers (a likeness, not surveyed) and the Red Bridge's inclined legs; drawn here as one opaque
+  // primitive on top of the terrain. The terrain and the water do not change.
+  // ---------------------------------------------------------------------------------------------
+  var BRIDGES_DEMO_ONLY = true; // the stretch where the twin draws the water (km 35-50)
+  var BRIDGE_COLOURS = { red: [0.66, 0.13, 0.10], road: [0.76, 0.74, 0.70], rail: [0.50, 0.49, 0.47], foot: [0.64, 0.57, 0.47] };
+  var PIER_COLOUR = [0.66, 0.64, 0.60];
+  var bridgesOn = true;
+  try {
+    bridgesOn = window.localStorage.getItem("eddie-bridges3d") !== "off";
+  } catch (e) {
+    bridgesOn = true;
+  }
+  var bridgesData = null;
+  var bridgesAsked = 0;
+  var bridgesBuilt = null; // { primitive, scene, count }
+  var bridgesBox = null;
+  var bridgesText = null;
+  var bridgesNote = "3D bridges: loading…";
+
+  var BRIDGE_VS = [
+    "in vec3 position3DHigh;",
+    "in vec3 position3DLow;",
+    "in float batchId;",
+    "in vec3 bridgeNormal;",
+    "in vec3 bridgeColour;",
+    "out vec3 v_normalEC;",
+    "out vec3 v_positionEC;",
+    "out vec3 v_colour;",
+    "void main() {",
+    "  vec4 p = czm_computePosition();",
+    "  v_positionEC = (czm_modelViewRelativeToEye * p).xyz;",
+    "  v_normalEC = czm_normal * bridgeNormal;",
+    "  v_colour = bridgeColour;",
+    "  gl_Position = czm_modelViewProjectionRelativeToEye * p;",
+    "}"
+  ].join("\n");
+
+  // Lit from the eye and from the sun, so the faces read in any light (a night replay too).
+  var BRIDGE_FS = [
+    "in vec3 v_normalEC;",
+    "in vec3 v_positionEC;",
+    "in vec3 v_colour;",
+    "void main() {",
+    "  vec3 toEye = normalize(-v_positionEC);",
+    "  vec3 n = normalize(v_normalEC);",
+    "  n = dot(n, toEye) < 0.0 ? -n : n;",
+    "  float head = dot(n, toEye);",
+    "  float sun = max(dot(n, normalize(czm_sunDirectionEC)), 0.0);",
+    "  out_FragColor = vec4(v_colour * (0.34 + 0.36 * head + 0.38 * sun), 1.0);",
+    "}"
+  ].join("\n");
+
+  function ecef(lon, lat, h) {
+    var out = [0, 0, 0];
+    toEcef(lon, lat, h, out, 0);
+    return out;
+  }
+
+  function sub(a, b) { return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]; }
+  function add3(a, b, s) { return [a[0] + b[0] * s, a[1] + b[1] * s, a[2] + b[2] * s]; }
+  function cross(a, b) { return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]; }
+  function unit3(a) {
+    var n = Math.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+    return n > 0 ? [a[0] / n, a[1] / n, a[2] / n] : [0, 0, 1];
+  }
+  function upAt(lon, lat) {
+    var l = lon * Math.PI / 180, p = lat * Math.PI / 180;
+    return [Math.cos(p) * Math.cos(l), Math.cos(p) * Math.sin(l), Math.sin(p)];
+  }
+
+  // Flat-shaded quads: four corners in order, one normal and colour each.
+  function BridgeMesh() {
+    this.positions = [];
+    this.normals = [];
+    this.colours = [];
+    this.indices = [];
+  }
+
+  BridgeMesh.prototype.quad = function (a, b, c, d, colour) {
+    var n = unit3(cross(sub(b, a), sub(d, a)));
+    var first = this.positions.length / 3;
+    var self = this;
+    [a, b, c, d].forEach(function (p) {
+      self.positions.push(p[0], p[1], p[2]);
+      self.normals.push(n[0], n[1], n[2]);
+      self.colours.push(colour[0], colour[1], colour[2]);
+    });
+    this.indices.push(first, first + 1, first + 2, first, first + 2, first + 3);
+  };
+
+  // A box between two rings of four corners (ring a: the start, ring b: the end), with its two ends.
+  BridgeMesh.prototype.prism = function (ringA, ringB, colour, capA, capB) {
+    for (var j = 0; j < 4; j++) {
+      var k = (j + 1) % 4;
+      this.quad(ringA[j], ringA[k], ringB[k], ringB[j], colour);
+    }
+    if (capA) {
+      this.quad(ringA[0], ringA[1], ringA[2], ringA[3], colour);
+    }
+    if (capB) {
+      this.quad(ringB[0], ringB[1], ringB[2], ringB[3], colour);
+    }
+  };
+
+  // A deck: the line of its top (lon, lat, height), swept as a slab with a parapet on each side.
+  function addDeck(mesh, deck) {
+    var line = deck.line;
+    var count = line.length / 3;
+    if (count < 2) {
+      return;
+    }
+    var centres = [], ups = [];
+    for (var i = 0; i < count; i++) {
+      centres.push(ecef(line[3 * i], line[3 * i + 1], line[3 * i + 2]));
+      ups.push(upAt(line[3 * i], line[3 * i + 1]));
+    }
+    var sides = centres.map(function (c, i) {
+      var along = unit3(sub(centres[Math.min(i + 1, count - 1)], centres[Math.max(i - 1, 0)]));
+      return unit3(cross(ups[i], along)); // to the left, level
+    });
+    var half = deck.w / 2, wall = Math.min(0.3, half / 4);
+    var colour = BRIDGE_COLOURS[deck.kind] || BRIDGE_COLOURS.road;
+    var light = colour.map(function (v) { return Math.min(1, v * 1.12); });
+    var shapes = [[-half, half, -deck.t, 0, colour]]; // the slab (or a girder)
+    if (deck.rail > 0) { // the parapets
+      shapes.push([half - wall, half, 0, deck.rail, light], [-half, -half + wall, 0, deck.rail, light]);
+    }
+    shapes.forEach(function (s) {
+      var rings = centres.map(function (c, i) {
+        var at = function (y, z) { return add3(add3(c, sides[i], y), ups[i], z); };
+        return [at(s[0], s[2]), at(s[1], s[2]), at(s[1], s[3]), at(s[0], s[3])];
+      });
+      for (var i = 0; i + 1 < rings.length; i++) {
+        mesh.prism(rings[i], rings[i + 1], s[4], i === 0, i + 2 === rings.length);
+      }
+    });
+  }
+
+  // A pier: a box from the ground to the deck's underside, turned along the bridge.
+  function addPier(mesh, p) {
+    var l = p.lon * Math.PI / 180, f = p.lat * Math.PI / 180, hd = p.heading * Math.PI / 180;
+    var east = [-Math.sin(l), Math.cos(l), 0];
+    var north = [-Math.sin(f) * Math.cos(l), -Math.sin(f) * Math.sin(l), Math.cos(f)];
+    var along = add3(add3([0, 0, 0], east, Math.sin(hd)), north, Math.cos(hd));
+    var across = add3(add3([0, 0, 0], east, Math.cos(hd)), north, -Math.sin(hd));
+    var ring = function (h) {
+      var c = ecef(p.lon, p.lat, h);
+      var at = function (a, b) { return add3(add3(c, along, a * p.along / 2), across, b * p.across / 2); };
+      return [at(-1, -1), at(1, -1), at(1, 1), at(-1, 1)];
+    };
+    mesh.prism(ring(p.bottom), ring(p.top), PIER_COLOUR, true, true);
+  }
+
+  // An inclined leg (the Red Bridge's): a square bar from the deck (a) to its foot (z).
+  function addLeg(mesh, g) {
+    var top = ecef(g.a[0], g.a[1], g.a[2]), foot = ecef(g.z[0], g.z[1], g.z[2]);
+    var axis = unit3(sub(foot, top));
+    var side = unit3(cross(axis, upAt(g.a[0], g.a[1])));
+    if (!isFinite(side[0]) || Math.abs(side[0]) + Math.abs(side[1]) + Math.abs(side[2]) < 1e-6) {
+      side = [-Math.sin(g.a[0] * Math.PI / 180), Math.cos(g.a[0] * Math.PI / 180), 0];
+    }
+    var other = unit3(cross(axis, side));
+    var ring = function (c) {
+      var at = function (a, b) { return add3(add3(c, side, a * g.size / 2), other, b * g.size / 2); };
+      return [at(-1, -1), at(1, -1), at(1, 1), at(-1, 1)];
+    };
+    mesh.prism(ring(top), ring(foot), BRIDGE_COLOURS.red, true, true);
+  }
+
+  function buildBridges(Cesium, data) {
+    var shown = {};
+    (data.bridges || []).forEach(function (b) {
+      if (!BRIDGES_DEMO_ONLY || b.demo) {
+        shown[b.id] = b;
+      }
+    });
+    var mesh = new BridgeMesh();
+    (data.decks || []).forEach(function (d) { if (shown[d.b]) { addDeck(mesh, d); } });
+    (data.piers || []).forEach(function (p) { if (shown[p.b]) { addPier(mesh, p); } });
+    (data.legs || []).forEach(function (g) { if (shown[g.b]) { addLeg(mesh, g); } });
+    if (!mesh.indices.length) {
+      return null;
+    }
+    var positions = new Float64Array(mesh.positions);
+    return {
+      count: Object.keys(shown).length,
+      primitive: new Cesium.Primitive({
+        geometryInstances: new Cesium.GeometryInstance({
+          geometry: new Cesium.Geometry({
+            attributes: {
+              position: attribute(positions, 3, true),
+              bridgeNormal: attribute(new Float32Array(mesh.normals), 3),
+              bridgeColour: attribute(new Float32Array(mesh.colours), 3)
+            },
+            indices: new Uint32Array(mesh.indices),
+            primitiveType: 4, // TRIANGLES
+            boundingSphere: Cesium.BoundingSphere.fromVertices(positions)
+          }),
+          id: "eddie-bridges3d"
+        }),
+        appearance: new Cesium.Appearance({
+          translucent: false,
+          closed: false,
+          vertexShaderSource: BRIDGE_VS,
+          fragmentShaderSource: BRIDGE_FS,
+          renderState: Cesium.Appearance.getDefaultRenderState(false, false)
+        }),
+        allowPicking: false,
+        asynchronous: false,
+        compressVertices: false,
+        vertexCacheOptimize: false,
+        interleave: false
+      })
+    };
+  }
+
+  function removeBridges() {
+    if (bridgesBuilt && bridgesBuilt.scene && !bridgesBuilt.scene.isDestroyed()) {
+      bridgesBuilt.scene.primitives.remove(bridgesBuilt.primitive);
+    }
+    bridgesBuilt = null;
+  }
+
+  function setBridgesNote(text) {
+    bridgesNote = text;
+    if (bridgesText && bridgesText.textContent !== text) {
+      bridgesText.textContent = text;
+    }
+  }
+
+  function tickBridges() {
+    var t = findTerria();
+    var current = t && t.cesium && t.cesium.scene;
+    if (bridgesBuilt && bridgesBuilt.scene !== current) {
+      removeBridges();
+    }
+    if (!bridgesOn) {
+      removeBridges();
+      setBridgesNote("3D bridges: off.");
+      return;
+    }
+    if (!current || current.mode !== 3) {
+      removeBridges();
+      setBridgesNote("3D bridges: switch the map to 3D to see them.");
+      return;
+    }
+    if (!bridgesData) {
+      if (Date.now() - bridgesAsked > 60000) {
+        bridgesAsked = Date.now();
+        fetch(BACKEND_URL + "/weather/bridges.json")
+          .then(function (response) { return response.ok ? response.json() : null; })
+          .then(function (data) {
+            if (data) {
+              bridgesData = data;
+            } else {
+              setBridgesNote("3D bridges: not made yet on this twin.");
+            }
+          })
+          .catch(function () { setBridgesNote("3D bridges: the backend did not answer; trying again in a minute."); });
+      }
+      return;
+    }
+    if (bridgesBuilt) {
+      return;
+    }
+    var Cesium = cesiumClasses();
+    if (!Cesium) {
+      setBridgesNote("3D bridges: not available (the map's 3D engine was not found).");
+      return;
+    }
+    var next = buildBridges(Cesium, bridgesData);
+    if (!next) {
+      setBridgesNote("3D bridges: none to draw.");
+      return;
+    }
+    current.primitives.add(next.primitive);
+    next.scene = current;
+    bridgesBuilt = next;
+    setBridgesNote("3D bridges: " + next.count + " bridges over the Alzette" +
+      (BRIDGES_DEMO_ONLY ? ", km " + (bridgesData.demo_km || [35, 50]).join("–") : "") + ".");
+    repaint();
+  }
+
+  function setBridgesOn(on) {
+    bridgesOn = !!on;
+    try {
+      window.localStorage.setItem("eddie-bridges3d", bridgesOn ? "on" : "off");
+    } catch (e) {
+      // Not remembered: on again on the next visit.
+    }
+    tickBridges();
+    repaint();
+  }
+
+  function bridgeButton(text, onClick, first) {
+    var button = document.createElement("button");
+    button.type = "button";
+    button.textContent = text;
+    button.style.cssText = "margin-left:" + (first ? "0" : "4px") + ";padding:1px 6px;cursor:pointer;" +
+      "border:1px solid rgba(255,255,255,0.4);border-radius:3px;background:transparent;color:inherit;font:inherit";
+    button.addEventListener("click", onClick);
+    return button;
+  }
+
   function bridgeRow() {
+    var box = document.createElement("div");
+    box.id = "eddie-bridges";
+    box.style.margin = "6px 0 2px";
     var row = document.createElement("div");
     row.id = "eddie-red-bridge";
-    row.style.margin = "6px 0 2px";
-    row.title = "Stand on the Grand Duchess Charlotte Bridge (Red Bridge), 74 m above the Alzette in Pfaffenthal. " +
-      "Replay a flood day (e.g. 14-15/07/2021, 3D buildings off) and press play to watch the water rise below. " +
-      "The bridge itself is not drawn.";
-    row.appendChild(document.createTextNode("Stand on the Red Bridge: "));
-    [["look upstream", true], ["look downstream", false]].forEach(function (choice, i) {
-      var button = document.createElement("button");
-      button.type = "button";
-      button.textContent = choice[0];
-      button.style.cssText = "margin-left:" + (i ? "4px" : "0") + ";padding:1px 6px;cursor:pointer;" +
-        "border:1px solid rgba(255,255,255,0.4);border-radius:3px;background:transparent;color:inherit;font:inherit";
-      button.addEventListener("click", function () { standOnRedBridge(choice[1]); });
-      row.appendChild(button);
-    });
-    return row;
+    row.title = "Stand on the Grand Duchess Charlotte Bridge (Red Bridge), 74 m above the Alzette in Pfaffenthal, " +
+      "or by the river below it. The 3D water is drawn only inside the area chosen in the AOI panel: choose one " +
+      "with km 35, turn the water surface on, replay a flood day (e.g. 14/07/2021) and press play.";
+    row.appendChild(document.createTextNode("Red Bridge: "));
+    row.appendChild(bridgeButton("look upstream", function () { standOnRedBridge(true); }, true));
+    row.appendChild(bridgeButton("look downstream", function () { standOnRedBridge(false); }, false));
+    row.appendChild(bridgeButton("by the river", standByTheRiver, false));
+    box.appendChild(row);
+    var label = document.createElement("label");
+    label.style.cssText = "display:flex;align-items:center;gap:6px;margin-top:4px";
+    label.title = "The bridges over the Alzette, drawn on top of the terrain (which has none: the water flows " +
+      "under them). From OpenStreetMap; each deck at the height of its road at both ends; piers a likeness, " +
+      "not surveyed; the Red Bridge after its published size (main span 234 m, legs 39-41 m).";
+    var tick3d = document.createElement("input");
+    tick3d.type = "checkbox";
+    tick3d.checked = bridgesOn;
+    tick3d.addEventListener("change", function () { setBridgesOn(tick3d.checked); });
+    label.appendChild(tick3d);
+    label.appendChild(document.createTextNode("3D bridges"));
+    box.appendChild(label);
+    bridgesText = document.createElement("div");
+    bridgesText.id = "eddie-bridges-note";
+    bridgesText.style.opacity = "0.85";
+    bridgesText.textContent = bridgesNote;
+    box.appendChild(bridgesText);
+    bridgesBox = box;
+    return box;
   }
   var checkbox = null;
 
@@ -1342,9 +1712,27 @@
   }
 
   function start() {
+    var bridgesBroken = false;
     setInterval(function () {
       attachNote();
       refreshArea(false);
+      // The 3D bridges do not depend on the rain layer: on their own, stopped alone after an error.
+      if (!bridgesBroken) {
+        try {
+          tickBridges();
+        } catch (error) {
+          bridgesBroken = true;
+          try {
+            removeBridges();
+          } catch (e) {
+            bridgesBuilt = null;
+          }
+          setBridgesNote("3D bridges: stopped after an error (" + error.message + ").");
+          if (window.console) {
+            window.console.error("[eddie-bridges3d]", error);
+          }
+        }
+      }
       if (broken) {
         return;
       }
@@ -1369,10 +1757,12 @@
 
   window.EddieRain3D = {
     setEnabled: setEnabled,
+    setBridges: setBridgesOn,
     state: function () {
       return {
         enabled: enabled, note: lastNote, drops: built ? built.drops_count : 0,
-        cells: built ? built.cells_count : 0, hours: shown
+        cells: built ? built.cells_count : 0, hours: shown,
+        bridges: { on: bridgesOn, note: bridgesNote, drawn: bridgesBuilt ? bridgesBuilt.count : 0 }
       };
     }
   };

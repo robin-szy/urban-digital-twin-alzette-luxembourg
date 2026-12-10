@@ -12,6 +12,7 @@ GET  /weather/rain-area.json         where the rain is shown: the current area o
 GET  /weather/climate.json           the climate around 2050: change of rain, temperature, heavy days per season
 GET  /weather/ground.json            the ground in one line: soil wetter/drier than usual, snow, air (?day=)
 GET  /weather/river.json             water level per gauge: measured, river model, highest ahead (?day=)
+GET  /weather/bridges.json           the bridges over the Alzette in 3D (decks, piers, the Red Bridge's legs)
 GET  /weather/map/cells.json?start=&end=  that map as numbers (1 km cells, wet cells' mm per hour), or ?latest=3
 GET  /weather/terria/rain/<date>.json a Terria init file showing that day's rain (the map and the sub-catchments)
 GET  /weather/wms/<date>/capabilities.xml  GeoServer's capabilities of the weather layers, time narrowed to that day
@@ -681,6 +682,24 @@ def river_route():
         answer = pipeline.river(conn, day)
     response = jsonify(answer)
     response.headers["Cache-Control"] = "max-age=300"
+    return response
+
+
+@blueprint.route("/weather/bridges.json", methods=["GET"])
+def bridges_route():
+    """The bridges over the Alzette in 3D (Lagloire, 2026-12-10, eddie_weather.bridges): decks with
+    their heights on the 3D terrain, piers and the Red Bridge's legs, for the map to draw on top of
+    the bare-earth terrain (the terrain and the water do not change). Made once from OSM and the
+    terrain with ``python -m eddie_weather.bridges``; served as stored."""
+    from flask import Response  # pylint: disable=import-outside-toplevel
+
+    from eddie_weather import bridges  # pylint: disable=import-outside-toplevel
+
+    if not bridges.DATA_FILE.is_file():
+        return _error("the 3D bridges are not made yet (python -m eddie_weather.bridges)", NOT_FOUND)
+    with open(bridges.DATA_FILE, encoding="utf-8") as f:
+        response = Response(f.read(), mimetype="application/json")
+    response.headers["Cache-Control"] = "public, max-age=3600"
     return response
 
 
