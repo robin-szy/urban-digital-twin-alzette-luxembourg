@@ -26,8 +26,11 @@
 
   var BACKEND_URL = "$BACKEND_URL";
   var CLOUD_M = 2500; // cloud base above the ground (m; exaggerated, as in the prototype)
-  var DROPS_PER_MM = 26; // drops per 1 km cell per mm/h (as in the prototype)
-  var MAX_DROPS = 60000;
+  // Lagloire, 2026-12-10 (for the presentation): denser rain, and a clear difference between light
+  // and heavy rain - twice the drops per mm/h (26 in the prototype), faint thin streaks in light
+  // rain, bright thick ones in heavy rain.
+  var DROPS_PER_MM = 50; // drops per 1 km cell per mm/h
+  var MAX_DROPS = 100000;
   // The falling rain asks the map to redraw the whole scene at every frame (up to 60 a second).
   // Lagloire, 2026-12-10: capping it at 24 was tried and looked worse on the twin; back to every frame.
   var RAIN_FPS = 60;
@@ -35,7 +38,7 @@
   // only the hour shown must stay under MAX_DROPS; the window may hold up to MAX_WINDOW_DROPS.
   // (It scaled them all so that the sum of every cell's wettest hour stayed under MAX_DROPS: on a
   // stormy day each hour showed far fewer drops than before the window, as seen on the twin.)
-  var MAX_WINDOW_DROPS = 150000;
+  var MAX_WINDOW_DROPS = 200000;
   // Lagloire, 2026-12-10 (B): the drops carry the rain of WINDOW_HOURS hours, so a replay goes on
   // for that many hours without rebuilding them (it was rebuilt at every hour: every 2-6 s at
   // 10-30 min/s, which made the map stutter); the "blend" uniform is the time in the window, in hours.
@@ -51,8 +54,8 @@
   // every rebuild slow while the camera moved).
   var NEAR_RADIUS_M = 300;
   var NEAR_FALL_M = 80;
-  var NEAR_MAX_DROPS = 15000;
-  var NEAR_FULL_MM = 30; // all the near drops fall at this rain (mm/h) and above
+  var NEAR_MAX_DROPS = 20000;
+  var NEAR_FULL_MM = 25; // all the near drops fall at this rain (mm/h) and above
   var NEAR_MAX_EYE_M = 1500;
   var NEAR_MOVE_M = 100; // built again around the camera once it moved this far
   var NEAR_GRID = 9;
@@ -221,7 +224,7 @@
     "  float side = mod(dropInfo.x, 2.0) * 2.0 - 1.0;",
     "  float size = log2(1.0 + max(mm, 0.0));",
     "  float len = clamp(120.0 + 90.0 * size, 100.0, 650.0);",
-    "  float width = clamp(1.0 + 0.6 * size, 1.0, 4.0);",
+    "  float width = clamp(0.8 + 0.7 * size, 0.8, 4.5);",
     "  vec4 base = czm_computePosition();",
     "  vec3 world = position3DHigh + position3DLow;",
     "  vec3 up = normalize(vec3(world.x, world.y, world.z / (1.0 - 6.69437999014e-3)));",
@@ -240,7 +243,7 @@
     "  vec4 p = tail > 0.5 ? t : h;",
     "  p.xy += vec2(-along.y, along.x) * side * 0.5 * width / half_view * p.w;",
     "  gl_Position = p;",
-    "  v_alpha = (0.45 + 0.4 * smoothstep(0.1, 10.0, mm)) * (tail > 0.5 ? 0.1 : 1.0);",
+    "  v_alpha = (0.25 + 0.6 * smoothstep(0.3, 20.0, mm)) * (tail > 0.5 ? 0.1 : 1.0);",
     "}"
   ].join("\n");
 
@@ -877,7 +880,7 @@
     "  float side = mod(dropInfo.x, 2.0) * 2.0 - 1.0;",
     "  float size = log2(1.0 + max(mm, 0.0));",
     "  float len = clamp(2.0 + 4.0 * size, 2.0, 25.0);",
-    "  float width = clamp(1.0 + 0.35 * size, 1.0, 3.0);",
+    "  float width = clamp(0.8 + 0.45 * size, 0.8, 3.0);",
     "  vec4 base = czm_computePosition();",
     "  vec3 world = position3DHigh + position3DLow;",
     "  vec3 up = normalize(vec3(world.x, world.y, world.z / (1.0 - 6.69437999014e-3)));",
@@ -896,7 +899,7 @@
     "  vec4 p = tail > 0.5 ? t : h;",
     "  p.xy += vec2(-along.y, along.x) * side * 0.5 * width / half_view * p.w;",
     "  gl_Position = p;",
-    "  v_alpha = (0.25 + 0.5 * smoothstep(0.5, 30.0, mm)) * (tail > 0.5 ? 0.15 : 1.0);",
+    "  v_alpha = (0.15 + 0.6 * smoothstep(0.3, 20.0, mm)) * (tail > 0.5 ? 0.15 : 1.0);",
     "}"
   ].join("\n");
 
