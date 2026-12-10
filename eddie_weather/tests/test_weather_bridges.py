@@ -68,7 +68,11 @@ def data(tmp_path_factory):
         road("Pont Grande-Duchesse Charlotte", "primary", X0 + 178, X0 - 178, ya - 5, "11"),
         road("Pont Grande-Duchesse Charlotte", "footway", X0 - 178, X0 + 178, ya + 11, "12"),
         road("Pont Grande-Duchesse Charlotte", "cycleway", X0 - 178, X0 + 178, ya - 11, "13"),
-        road("Autoroute de Trèves", "motorway", river_x(ym) - 140, river_x(ym) + 140, ym, "20"),
+        # A long bridge cut into three OSM pieces: over the west bank, the river, the east bank.
+        road("Autoroute de Trèves", "motorway", river_x(ym) - 140, river_x(ym) - 40, ym, "20"),
+        road("Autoroute de Trèves", "motorway", river_x(ym) - 40, river_x(ym) + 40, ym, "21"),
+        road("Autoroute de Trèves", "motorway", river_x(ym) + 40, river_x(ym) + 140, ym, "22"),
+        road("Autoroute de Trèves", "motorway", river_x(ym) + 140, river_x(ym) + 400, ym, "23", bridge="F"),
         road("Rue basse", "residential", river_x(yl) - 15, river_x(yl) + 15, yl, "30"),
         road("Culvert", "track", river_x(yc) - 6, river_x(yc) + 6, yc, "40"),
         road("Not a bridge", "residential", river_x(yl + 300) - 20, river_x(yl + 300) + 20, yl + 300, "50", bridge="F"),
@@ -225,3 +229,45 @@ def test_two_footbridges_side_by_side_stay_two():
         geometry=[LineString([(0, 0), (30, 0)]), LineString([(0, 9), (30, 9)])], crs=2169)
     assert len(bridges.decks_of(parts)) == 2
     assert len(bridges.decks_of(parts, merge_all=True)) == 1
+
+
+def test_a_bridge_cut_into_pieces_is_followed_to_its_ends(made):
+    out, result = made
+    (motorway,) = by_name(result, "Autoroute")
+    decks = [d for d in result["decks"] if d["b"] == motorway["id"]]
+    assert len(decks) == 1
+    line = decks[0]["line"]
+    (x0, y0), (x1, y1) = TO_LUREF.transform(line[0], line[1]), TO_LUREF.transform(line[-3], line[-2])
+    # The three bridge pieces (280 m), not the road beyond them, nor only the piece over the river.
+    assert math.dist((x0, y0), (x1, y1)) == pytest.approx(280.0, abs=1.0)
+    parts = gpd.read_file(out / "bridge_parts.geojson")
+    assert parts.loc[parts["name"] == "Autoroute de Trèves", "osm_id"].tolist() == ["20+21+22"]
+
+
+def test_a_bridge_followed_onto_a_low_walkway_keeps_its_own_piece(tmp_path, monkeypatch):
+    """A footbridge 3 m above the water, joined to boardwalks marked bridge over a floodplain at
+    water level: followed whole, its deck would sink to the water; it keeps the crossing piece."""
+    x0, y0 = 70000.0, 80000.0
+    markers = gpd.GeoDataFrame({"TOPONYME": "Alzette", "KILO_KM": [40.0, 41.0]},
+                               geometry=[Point(x0, y0 + 500), Point(x0, y0 - 500)], crs=2169)
+    markers.to_file(tmp_path / "km.gpkg", layer=bridges.KM_LAYER, driver="GPKG")
+    gpd.GeoDataFrame({"osm_id": ["1"], "code": [8101], "fclass": ["river"], "width": [0], "name": ["Alzette"]},
+                     geometry=[LineString([(x0, y0 + 500), (x0, y0 - 500)])], crs=2169).to_crs(4326).to_file(
+        tmp_path / "osm.gpkg", layer=bridges.WATERWAYS_LAYER)
+    roads = [road("", "footway", x0 - 300, x0 - 15, y0, "1"), road("Footbridge", "footway", x0 - 15, x0 + 15, y0, "2"),
+             road("", "footway", x0 + 15, x0 + 300, y0, "3")]
+    gpd.GeoDataFrame(roads, crs=2169).to_crs(4326).to_file(tmp_path / "osm.gpkg", layer=bridges.ROADS_LAYER)
+    rails = [dict(osm_id="9", code=6101, fclass="rail", name="", layer="0", bridge="F", tunnel="F",
+                  geometry=LineString([(x0 + 900, y0), (x0 + 950, y0)]))]
+    gpd.GeoDataFrame(rails, crs=2169).to_crs(4326).to_file(tmp_path / "osm.gpkg", layer=bridges.RAILWAYS_LAYER)
+    xx = x0 - 600 + np.arange(1200) + 0.5
+    dx = np.abs(xx - x0)
+    row = np.where(dx < 5, 100.0, np.where(dx <= 40, 103.0, 100.2))  # river, banks, floodplain at water level
+    with rasterio.open(tmp_path / "dem.tif", "w", driver="GTiff", width=1200, height=1200, count=1, dtype="float32",
+                       crs="EPSG:2169", transform=from_origin(x0 - 600, y0 + 600, 1.0, 1.0), nodata=-9999) as dem:
+        dem.write(np.tile(row, (1200, 1)).astype("float32"), 1)
+    monkeypatch.setattr(bridges, "OSM_GPKG", tmp_path / "osm.gpkg")
+    monkeypatch.setattr(bridges, "KM_GPKG", tmp_path / "km.gpkg")
+    parts, groups, _, _ = bridges.find(bridges.Terrain(tmp_path / "dem.tif"))
+    assert parts["osm_id"].tolist() == ["2"]
+    assert groups.at[0, "above_river_m"] == pytest.approx(3.0, abs=0.2)

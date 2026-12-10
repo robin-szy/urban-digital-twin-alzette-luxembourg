@@ -9,7 +9,8 @@ or the water changes.
 
 Where the data comes from
   - Which bridges: OpenStreetMap roads and railways marked "bridge" (OSM_GPKG, the file the
-    twin already uses) that cross the OSM Alzette line.
+    twin already uses) that cross the OSM Alzette line, followed through the bridge pieces joined
+    to them end to end (OSM cuts a bridge into pieces over the river, the banks, roads, railways).
   - River km: the official km markers (0 at Ettelbrueck, growing upstream).
   - Deck height: the terrain just beyond both ends of the bridge, where the road is back on
     the ground; the deck runs straight between the two ends, never under the ground, and a
@@ -65,6 +66,7 @@ DATA_FILE = pathlib.Path(__file__).with_name("bridges_3d.json")
 
 SEARCH_M = 1500.0               # roads and railways read this far around the river
 CROSS_M = 3.0                   # a bridge crosses if it comes this close to the river line
+CHAIN_MAX_M = 3000.0            # a bridge followed piece by piece up to this length
 GROUP_M = 40.0                  # parts whose crossings are this close, at similar heights, are one bridge
 GROUP_DECK_M = 5.0
 BEYOND_M = (2.0, 8.0)           # the approach road this far beyond an end gives the deck height there
@@ -167,9 +169,10 @@ def osm_bridges(area):
         ways = gpd.read_file(OSM_GPKG, layer=layer, bbox=area)
         if "bridge" not in ways.columns:
             raise ValueError(f"No 'bridge' column in {layer}; columns: {list(ways.columns)}")
-        ways = ways[ways["bridge"].apply(is_true)]
+        # Masks as numpy booleans: an empty pandas mask of dtype object would drop the geometry.
+        ways = ways[ways["bridge"].map(is_true).to_numpy(dtype=bool)]
         if "tunnel" in ways.columns:
-            ways = ways[~ways["tunnel"].apply(is_true)]
+            ways = ways[~ways["tunnel"].map(is_true).to_numpy(dtype=bool)]
         ways = ways.to_crs(CRS)
         ways["source"] = source
         frames.append(ways)
@@ -272,6 +275,56 @@ def angle_deg(line, point, river) -> float:
 # Step 1: the bridges and their parts
 # =============================================================================================
 
+def whole_bridges(crossing, every):
+    """
+    Each crossing part followed through the bridge pieces joined to it end to end (OSM often cuts a
+    bridge into pieces: over the river, over a bank, a road, a railway), so a deck runs the bridge's
+    whole length. Pieces of the same kind (road, rail) meeting at an end are joined; at a fork the
+    line through the crossing part is kept. Two crossing parts of one bridge give it once.
+
+    `crossing` keeps the index of `every`. Returns a GeoDataFrame (index reset) like `crossing`, the
+    geometry the whole bridge, osm_id the pieces' ids, and the number of pieces.
+    """
+    import geopandas as gpd  # pylint: disable=import-outside-toplevel
+    from shapely.ops import linemerge  # pylint: disable=import-outside-toplevel
+
+    def node(xy):
+        return round(xy[0], 2), round(xy[1], 2)
+
+    at_node = {}
+    for j, g in every.geometry.items():
+        for xy in (g.coords[0], g.coords[-1]):
+            at_node.setdefault((every.at[j, "source"], node(xy)), []).append(j)
+    rows, seen = [], set()
+    for i, part in crossing.iterrows():
+        group, todo, total = {i}, [i], part.geometry.length
+        while todo:
+            g = every.geometry[todo.pop()]
+            for xy in (g.coords[0], g.coords[-1]):
+                for k in at_node.get((part["source"], node(xy)), []):
+                    if k not in group and total + every.geometry[k].length <= CHAIN_MAX_M:
+                        group.add(k)
+                        total += every.geometry[k].length
+                        todo.append(k)
+        merged = linemerge([every.geometry[k] for k in sorted(group)])
+        if merged.geom_type != "LineString":
+            own = part.geometry
+            merged = max(merged.geoms, key=lambda m: m.buffer(0.01).intersection(own).length)
+        used = sorted(k for k in group if merged.buffer(0.01).contains(every.geometry[k]))
+        key = tuple(used)
+        if key in seen:
+            continue
+        seen.add(key)
+        row = part.copy()
+        row["geometry"] = merged
+        row["osm_id"] = "+".join(str(every.at[k, "osm_id"]) for k in used)
+        row["pieces"] = len(used)
+        row["own"] = part.geometry
+        row["own_osm_id"] = str(part.get("osm_id", ""))
+        rows.append(row)
+    return gpd.GeoDataFrame(rows, geometry="geometry", crs=every.crs).reset_index(drop=True)
+
+
 def find(terrain) -> tuple:
     """
     The OSM bridge parts crossing the Alzette, grouped into bridges.
@@ -296,17 +349,20 @@ def find(terrain) -> tuple:
     say(f"  river line: {river.length / 1000:.1f} km")
 
     say("Reading the OSM bridges (roads, railways) ...")
-    parts = osm_bridges(area)
-    say(f"  {len(parts)} bridge parts within {SEARCH_M:.0f} m of the river")
-    parts = parts[parts.intersects(river.buffer(CROSS_M))].reset_index(drop=True)
-    say(f"  {len(parts)} of them cross the {RIVER}")
-    if parts.empty:
+    every = osm_bridges(area)
+    say(f"  {len(every)} bridge parts within {SEARCH_M:.0f} m of the river")
+    crossing = every[every.intersects(river.buffer(CROSS_M))]
+    say(f"  {len(crossing)} of them cross the {RIVER}")
+    if crossing.empty:
         raise ValueError("No bridge crosses the river: check the OSM file and its layer names.")
+    parts = whole_bridges(crossing, every)
+    pieces = int(parts["pieces"].sum())
+    say(f"  followed piece by piece: {len(parts)} bridge lines from {pieces} OSM pieces "
+        f"({pieces - len(crossing)} pieces over the banks, roads or railways added)")
 
     say("Reading the terrain under and around each bridge ...")
-    rows = []
-    for i, part in parts.iterrows():
-        line = part.geometry
+
+    def measure(line):
         hit = line.intersection(river)
         if hit.is_empty:
             cross = nearest_points(line, river)[0]
@@ -326,9 +382,21 @@ def find(terrain) -> tuple:
         inner = (t > 0.15 * line.length) & (t < 0.85 * line.length)
         clear = deck - ground
         min_clear = float(np.nanmin(clear[inner])) if inner.any() and np.isfinite(clear[inner]).any() else float("nan")
+        return cross, ends, deck_at_cross, river_ground, min_clear
+
+    rows, geometries = [], []
+    for i, part in parts.iterrows():
+        line, osm_id = part.geometry, str(part.get("osm_id", ""))
+        cross, ends, deck_at_cross, river_ground, min_clear = measure(line)
+        # A piece followed onto a low walkway over the floodplain can bring the deck down to the
+        # water: then the crossing piece alone, as OSM draws it.
+        if part.get("pieces", 1) > 1 and not deck_at_cross - river_ground >= MIN_ABOVE_RIVER_M:
+            line, osm_id = part["own"], str(part["own_osm_id"])
+            cross, ends, deck_at_cross, river_ground, min_clear = measure(line)
+        geometries.append(line)
         fclass = str(part.get("fclass", "") or "")
         rows.append({
-            "part": i, "osm_id": str(part.get("osm_id", "")), "name": str(part.get("name", "") or ""),
+            "part": i, "osm_id": osm_id, "name": str(part.get("name", "") or ""),
             "source": part["source"], "fclass": fclass, "kind": kind_of(part["source"], fclass),
             "length_m": round(line.length, 1), "width_m": WIDTH_M.get(fclass, 6),
             "km": round(km_line.km(cross), 3), "km_line_dist_m": round(km_line.distance(cross), 1),
@@ -343,7 +411,7 @@ def find(terrain) -> tuple:
 
     crosses = gpd.GeoSeries(gpd.points_from_xy(table["cross_x"], table["cross_y"]), crs=CRS).to_crs(4326)
     table["lon"], table["lat"] = crosses.x.round(6), crosses.y.round(6)
-    parts = gpd.GeoDataFrame(table, geometry=list(parts.geometry), crs=CRS)
+    parts = gpd.GeoDataFrame(table, geometry=geometries, crs=CRS)
 
     groups = []
     for bridge, g in table.groupby("bridge"):
