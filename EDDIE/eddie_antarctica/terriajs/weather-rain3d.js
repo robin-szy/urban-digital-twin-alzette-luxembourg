@@ -27,11 +27,10 @@
   var BACKEND_URL = "$BACKEND_URL";
   var CLOUD_M = 2500; // cloud base above the ground (m; exaggerated, as in the prototype)
   var DROPS_PER_MM = 26; // drops per 1 km cell per mm/h (as in the prototype)
-  var MAX_DROPS = 40000; // Lagloire, 2026-12-10: 60000 before; with the near rain, fewer far drops are enough
-  // Lagloire, 2026-12-10: the falling rain asks the map to redraw the whole scene (terrain, buildings,
-  // trees, water) at every frame; at most this many times a second (it was every frame, up to 60):
-  // without the rain the map redraws only when something changes, which is why it was so much faster.
-  var RAIN_FPS = 24;
+  var MAX_DROPS = 60000;
+  // The falling rain asks the map to redraw the whole scene at every frame (up to 60 a second).
+  // Lagloire, 2026-12-10: capping it at 24 was tried and looked worse on the twin; back to every frame.
+  var RAIN_FPS = 60;
   // Lagloire, 2026-12-10 (B): the drops carry the rain of WINDOW_HOURS hours, so a replay goes on
   // for that many hours without rebuilding them (it was rebuilt at every hour: every 2-6 s at
   // 10-30 min/s, which made the map stutter); the "blend" uniform is the time in the window, in hours.
@@ -47,7 +46,7 @@
   // every rebuild slow while the camera moved).
   var NEAR_RADIUS_M = 300;
   var NEAR_FALL_M = 80;
-  var NEAR_MAX_DROPS = 10000;
+  var NEAR_MAX_DROPS = 15000;
   var NEAR_FULL_MM = 30; // all the near drops fall at this rain (mm/h) and above
   var NEAR_MAX_EYE_M = 1500;
   var NEAR_MOVE_M = 100; // built again around the camera once it moved this far
