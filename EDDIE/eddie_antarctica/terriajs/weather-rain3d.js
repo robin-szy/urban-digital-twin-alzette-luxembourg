@@ -67,6 +67,15 @@
   var NEAR_MAX_EYE_M = 1500;
   var NEAR_MOVE_M = 100; // built again around the camera once it moved this far
   var NEAR_GRID = 9;
+  // Wind (Lagloire, 2026-12-11, asked on the twin: real rain is not always straight, it leans with
+  // the wind; a first version on 17 Nov slanted its screen rain by the wind). The 10 m wind of the
+  // time shown at the centre of the area, hourly, from Open-Meteo: ERA5 for the past (as the model
+  // rain), the forecast model for the last WIND_RECENT_DAYS days and the coming days. The drops move
+  // with the wind as they fall: tilt = wind speed / fall speed of the rain's typical drop, at most
+  // WIND_MAX_TILT (70 degrees), with gusts of +-25 % over a few seconds.
+  var WIND_ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive";
+  var WIND_FORECAST_URL = "https://api.open-meteo.com/v1/forecast";
+  var WIND_RECENT_DAYS = 80;
   var MIN_MM = 0.1; // the legend's "dry" limit
   var DEFAULT_GROUND_M = 300; // ellipsoid height of the basin when the terrain is not loaded yet
   var LIVE_HOURS = 3;
@@ -204,7 +213,23 @@
     "float rainSize(float mm) { return log2(1.0 + max(mm, 0.0)); }",
     "float rainLength(float mm) { return clamp(120.0 + 90.0 * rainSize(mm), 100.0, 650.0); }",
     "float rainWidth(float mm) { return clamp(0.8 + 0.7 * rainSize(mm), 0.8, 4.5); }",
-    "float rainAlpha(float mm, float tail) { return (0.25 + 0.6 * smoothstep(0.3, 20.0, mm)) * (tail > 0.5 ? 0.1 : 1.0); }"
+    "float rainAlpha(float mm, float tail) { return (0.25 + 0.6 * smoothstep(0.3, 20.0, mm)) * (tail > 0.5 ? 0.1 : 1.0); }",
+    // Fall speed (m/s) of the rain's median drop: Marshall-Palmer median diameter 0.89 R^0.21 mm,
+    // Atlas et al. (1973) terminal speed 9.65 - 10.3 exp(-0.6 D): ~3.6 m/s at 1 mm/h, ~6.6 at 50.
+    "float rainFallSpeed(float mm) {",
+    "  float d = 0.895 * pow(max(mm, 0.1), 0.21);",
+    "  return max(9.65 - 10.3 * exp(-0.6 * d), 1.0);",
+    "}",
+    // Horizontal metres a drop moves per metre of fall: the wind (east, north m/s, with gusts)
+    // over the fall speed, at most tan(70 degrees).
+    "vec3 rainDrift(vec3 up, float mm) {",
+    "  vec3 east = normalize(cross(vec3(0.0, 0.0, 1.0), up));",
+    "  vec3 north = cross(up, east);",
+    "  float gust = 1.0 + 0.25 * sin(RAIN3D_TIME * 0.9) * sin(RAIN3D_TIME * 0.31 + 1.3);",
+    "  vec3 d = (RAIN3D_WIND_E * east + RAIN3D_WIND_N * north) * gust / rainFallSpeed(mm);",
+    "  float l = length(d);",
+    "  return l > 2.75 ? d * (2.75 / l) : d;",
+    "}"
   ].join("\n");
 
   // The rain of the window's hours (three vec4 attributes) at the time in the window.
@@ -248,8 +273,10 @@
     "  vec3 up = normalize(vec3(world.x, world.y, world.z / (1.0 - 6.69437999014e-3)));",
     "  float fall = RAIN3D_FALL;",
     "  float head = fall * (1.0 - fract(RAIN3D_TIME * dropInfo.z + dropInfo.y));",
+    "  vec3 path = normalize(up - rainDrift(up, mm));", // up the drop's path, against the wind
+    "  float rise = max(dot(path, up), 0.2);",
     "  vec4 h = czm_modelViewProjectionRelativeToEye * vec4(base.xyz + up * head, 1.0);",
-    "  vec4 t = czm_modelViewProjectionRelativeToEye * vec4(base.xyz + up * min(head + len, fall), 1.0);",
+    "  vec4 t = czm_modelViewProjectionRelativeToEye * vec4(base.xyz + up * head + path * min(len, (fall - head) / rise), 1.0);",
     "  if (h.w <= 0.0 || t.w <= 0.0) {", // behind the camera
     "    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);",
     "    v_alpha = 0.0;",
@@ -280,7 +307,7 @@
     "czm_material czm_getMaterial(czm_materialInput materialInput) {",
     "  czm_material material = czm_getDefaultMaterial(materialInput);",
     // time and blend are used by the vertex shader; named here so Cesium declares them.
-    "  material.diffuse = vec3(0.80, 0.89, 0.96) + 0.0 * vec3(time, blend, 0.0);",
+    "  material.diffuse = vec3(0.80, 0.89, 0.96) + 0.0 * vec3(time, blend, windE + windN);",
     "  material.alpha = materialInput.st.x;",
     "  return material;",
     "}"
@@ -390,11 +417,15 @@
     var names = Object.keys(material._uniforms || {});
     var time = names.find(function (n) { return /^time_\d+$/.test(n); });
     var blend = names.find(function (n) { return /^blend_\d+$/.test(n); });
-    if (!time || !blend) {
+    var windE = names.find(function (n) { return /^windE_\d+$/.test(n); });
+    var windN = names.find(function (n) { return /^windN_\d+$/.test(n); });
+    if (!time || !blend || !windE || !windN) {
       throw new Error("the map engine's material uniforms were not found");
     }
-    return "uniform float " + time + ";\nuniform float " + blend + ";\n" +
-      vs.replace(/RAIN3D_TIME/g, time).replace(/RAIN3D_BLEND/g, blend);
+    return "uniform float " + time + ";\nuniform float " + blend + ";\nuniform float " + windE +
+      ";\nuniform float " + windN + ";\n" +
+      vs.replace(/RAIN3D_TIME/g, time).replace(/RAIN3D_BLEND/g, blend)
+        .replace(/RAIN3D_WIND_E/g, windE).replace(/RAIN3D_WIND_N/g, windN);
   }
 
   // The same for a material with the blend uniform only (the clouds).
@@ -547,7 +578,7 @@
     });
 
     var dropMaterial = new Cesium.Material({
-      fabric: { uniforms: { time: 0.0, blend: 0.0 }, source: DROP_MATERIAL },
+      fabric: { uniforms: { time: 0.0, blend: 0.0, windE: 0.0, windN: 0.0 }, source: DROP_MATERIAL },
       translucent: true
     });
     var dropVs = sharedUniforms(dropMaterial, DROP_VS.replace(/RAIN3D_FALL/g, CLOUD_M.toFixed(1)));
@@ -905,8 +936,11 @@
     "  vec3 up = normalize(vec3(world.x, world.y, world.z / (1.0 - 6.69437999014e-3)));",
     "  float fall = RAIN3D_FALL;",
     "  float head = fall * (1.0 - fract(RAIN3D_TIME * dropInfo.z + dropInfo.y));",
-    "  vec4 h = czm_modelViewProjectionRelativeToEye * vec4(base.xyz + up * head, 1.0);",
-    "  vec4 t = czm_modelViewProjectionRelativeToEye * vec4(base.xyz + up * min(head + len, fall), 1.0);",
+    "  vec3 drift = rainDrift(up, mm);", // the drop comes from upwind and lands on its spot
+    "  float rise = inversesqrt(1.0 + dot(drift, drift));",
+    "  float top = min(head + len * rise, fall);",
+    "  vec4 h = czm_modelViewProjectionRelativeToEye * vec4(base.xyz + (up - drift) * head, 1.0);",
+    "  vec4 t = czm_modelViewProjectionRelativeToEye * vec4(base.xyz + (up - drift) * top, 1.0);",
     "  if (h.w <= 0.0 || t.w <= 0.0) {",
     "    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);",
     "    v_alpha = 0.0;",
@@ -998,7 +1032,7 @@
       indices.set([k * 4, k * 4 + 1, k * 4 + 2, k * 4 + 1, k * 4 + 3, k * 4 + 2], k * 6);
     }
     var material = new Cesium.Material({
-      fabric: { uniforms: { time: 0.0, blend: 0.0 }, source: DROP_MATERIAL },
+      fabric: { uniforms: { time: 0.0, blend: 0.0, windE: 0.0, windN: 0.0 }, source: DROP_MATERIAL },
       translucent: true
     });
     var vs = sharedUniforms(material, NEAR_VS.replace(/RAIN3D_FALL/g, NEAR_FALL_M.toFixed(1))
@@ -1825,7 +1859,8 @@
       repaint();
     }
     updateNear(Cesium, answer, win, built && built.scale > 0 ? built.scale : 1);
-    note(describe(pair, answer));
+    applyWind(answer, ms);
+    note(describe(pair, answer) + windShown.text);
     showGround(pair.blend < 0.5 ? pair.a.ms : pair.b.ms);
     showRiver(pair.blend < 0.5 ? pair.a.ms : pair.b.ms);
   }
@@ -1840,6 +1875,110 @@
     if (scene && !scene.isDestroyed()) {
       scene.requestRender();
     }
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Wind: the hourly 10 m wind at the centre of the area, around the time shown (see WIND_*).
+  // ---------------------------------------------------------------------------------------------
+  var winds = {}; // "day|lon|lat" -> { times (ms), u, v (m/s towards east, north), source }
+  var windAsked = {};
+  var windShown = { e: 0, n: 0, text: "" };
+
+  function windCentre(answer) {
+    var lons = answer.cells.lon, lats = answer.cells.lat;
+    if (!lons || !lons.length) {
+      return null;
+    }
+    var x = 0, y = 0;
+    for (var i = 0; i < lons.length; i++) {
+      x += lons[i];
+      y += lats[i];
+    }
+    // Rounded, so the same area asks the same thing (ERA5 is ~30 km anyway).
+    return { lon: Math.round(x / lons.length * 20) / 20, lat: Math.round(y / lats.length * 20) / 20 };
+  }
+
+  function utcDay(ms) {
+    return new Date(ms).toISOString().slice(0, 10);
+  }
+
+  function loadWind(key, day, centre) {
+    if (winds[key] || windAsked[key]) {
+      return;
+    }
+    windAsked[key] = true;
+    var dayMs = Date.parse(day + "T00:00:00Z");
+    var recent = Date.now() - dayMs < WIND_RECENT_DAYS * DAY;
+    var url = (recent ? WIND_FORECAST_URL : WIND_ARCHIVE_URL) + "?latitude=" + centre.lat + "&longitude=" + centre.lon +
+      "&start_date=" + utcDay(dayMs - DAY) + "&end_date=" + utcDay(dayMs + DAY) +
+      "&hourly=wind_speed_10m,wind_direction_10m&wind_speed_unit=ms&timeformat=unixtime&timezone=GMT";
+    fetch(url).then(function (response) {
+      if (!response.ok) {
+        throw new Error("HTTP " + response.status);
+      }
+      return response.json();
+    }).then(function (data) {
+      var hourly = data && data.hourly;
+      var out = { times: [], u: [], v: [], source: recent ? "forecast model" : "ERA5" };
+      (hourly && hourly.time || []).forEach(function (t, i) {
+        var speed = hourly.wind_speed_10m[i], from = hourly.wind_direction_10m[i];
+        if (typeof speed === "number" && typeof from === "number") {
+          out.times.push(t * 1000);
+          out.u.push(-speed * Math.sin(from * Math.PI / 180)); // blowing towards the east
+          out.v.push(-speed * Math.cos(from * Math.PI / 180)); // towards the north
+        }
+      });
+      winds[key] = out;
+    }).catch(function () {
+      // Asked again after a minute; meanwhile the rain falls straight.
+      setTimeout(function () { delete windAsked[key]; }, RETRY_MS);
+    });
+  }
+
+  // The wind at ms (m/s towards east and north, between the hours), or null while not loaded.
+  function windAt(answer, ms) {
+    var centre = windCentre(answer);
+    if (!centre) {
+      return null;
+    }
+    var day = utcDay(ms);
+    var key = day + "|" + centre.lon + "|" + centre.lat;
+    loadWind(key, day, centre);
+    var w = winds[key];
+    if (!w || !w.times.length) {
+      return null;
+    }
+    var i = 0;
+    while (i < w.times.length - 1 && w.times[i + 1] <= ms) {
+      i++;
+    }
+    var j = Math.min(i + 1, w.times.length - 1);
+    var f = j > i ? Math.max(0, Math.min(1, (ms - w.times[i]) / (w.times[j] - w.times[i]))) : 0;
+    return { e: w.u[i] * (1 - f) + w.u[j] * f, n: w.v[i] * (1 - f) + w.v[j] * f, source: w.source };
+  }
+
+  var COMPASS = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"];
+
+  // The wind on the drops (far and near) and its line in the note.
+  function applyWind(answer, ms) {
+    var w = windAt(answer, ms);
+    var e = w ? w.e : 0, n = w ? w.n : 0;
+    var speed = Math.hypot(e, n);
+    var from = (Math.atan2(-e, -n) * 180 / Math.PI + 360) % 360;
+    windShown = {
+      e: e, n: n,
+      text: !w ? " Wind: loading (the rain falls straight meanwhile)." : speed < 0.5
+        ? " Wind: calm (" + w.source + "), the rain falls straight."
+        : " Wind: " + speed.toFixed(1) + " m/s from the " + COMPASS[Math.round(from / 22.5) % 16] + " (" + w.source +
+          ", 10 m above the ground), the rain leans with it."
+    };
+    [built && built.dropMaterial, near && near.material].forEach(function (material) {
+      if (material && (Math.abs(material.uniforms.windE - e) > 0.01 || Math.abs(material.uniforms.windN - n) > 0.01)) {
+        material.uniforms.windE = e;
+        material.uniforms.windN = n;
+        repaint();
+      }
+    });
   }
 
   var lastRainFrame = 0;
@@ -2180,6 +2319,7 @@
         enabled: enabled, note: lastNote, drops: built ? built.drops_count : 0,
         cells: built ? built.cells_count : 0, hours: shown,
         near: near ? { shown: !!near.drops.show, mm: near.material.uniforms.blend, thin: near.thin } : null,
+        wind: { east: windShown.e, north: windShown.n, text: windShown.text },
         bridges: { on: bridgesOn, note: bridgesNote, drawn: bridgesBuilt ? bridgesBuilt.count : 0 }
       };
     }
