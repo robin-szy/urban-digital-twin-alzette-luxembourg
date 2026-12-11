@@ -52,10 +52,18 @@
   // in heavy rain, all of them only at 30 mm/h (it was 8: heavy rain looked like moderate rain);
   // the terrain under them read on a 9 x 9 grid (81 lookups instead of one per drop, which made
   // every rebuild slow while the camera moved).
+  // Lagloire, 2026-12-11 (asked on the twin: the rain must look as strong in the street as from the
+  // air): the near rain follows the same rules as the rain seen from the air - its drops grow in
+  // number with the rain up to the "extreme" class (50 mm/h; it stopped at 25, so heavy and extreme
+  // looked alike in the street), with the same brightness and width for the same mm/h (RAIN_LOOK_GLSL;
+  // light rain was fainter in the street), a length on the same curve, and thinned as much as the
+  // rain seen from the air when a stormy window holds more drops than MAX_DROPS. Same 800 drops per
+  // mm/h as before up to 25 mm/h.
   var NEAR_RADIUS_M = 300;
   var NEAR_FALL_M = 80;
-  var NEAR_MAX_DROPS = 20000;
-  var NEAR_FULL_MM = 25; // all the near drops fall at this rain (mm/h) and above
+  var NEAR_MAX_DROPS = 40000;
+  var NEAR_FULL_MM = 50; // all the near drops fall at this rain (mm/h) and above: "extreme"
+  var NEAR_LENGTH_DIVISOR = 26; // near drops are this many times shorter (650 m -> 25 m)
   var NEAR_MAX_EYE_M = 1500;
   var NEAR_MOVE_M = 100; // built again around the camera once it moved this far
   var NEAR_GRID = 9;
@@ -189,6 +197,16 @@
   // the number of drops alone, light and moderate rain looked the same). For the WMO classes:
   //   very light 0.3 mm/h: ~155 m, 1.2 px | light 1: ~210 m, 1.6 px | moderate 5: ~350 m, 2.5 px |
   //   heavy 20: ~515 m, 3.6 px | extreme 50+: ~630 m, 4 px. Lengths are not to scale, as the heights.
+  // Lagloire, 2026-12-11: one look for the rain seen from the air and in the street (the near rain
+  // had its own brightness and width). Length in metres for the rain from the air (the near rain
+  // divides it by NEAR_LENGTH_DIVISOR), width in pixels, alpha of the head (the tail fades to 10 %).
+  var RAIN_LOOK_GLSL = [
+    "float rainSize(float mm) { return log2(1.0 + max(mm, 0.0)); }",
+    "float rainLength(float mm) { return clamp(120.0 + 90.0 * rainSize(mm), 100.0, 650.0); }",
+    "float rainWidth(float mm) { return clamp(0.8 + 0.7 * rainSize(mm), 0.8, 4.5); }",
+    "float rainAlpha(float mm, float tail) { return (0.25 + 0.6 * smoothstep(0.3, 20.0, mm)) * (tail > 0.5 ? 0.1 : 1.0); }"
+  ].join("\n");
+
   // The rain of the window's hours (three vec4 attributes) at the time in the window.
   var WINDOW_GLSL = [
     "in vec4 rainA;",
@@ -212,6 +230,7 @@
     "in float batchId;",
     "in vec4 dropInfo;", // corner (0, 1 at the head, 2, 3 at the tail), phase, falls per second, rank (mm)
     WINDOW_GLSL,
+    RAIN_LOOK_GLSL,
     "out float v_alpha;",
     "void main() {",
     "  float mm = windowMm();",
@@ -222,9 +241,8 @@
     "  }",
     "  float tail = floor(dropInfo.x / 2.0);",
     "  float side = mod(dropInfo.x, 2.0) * 2.0 - 1.0;",
-    "  float size = log2(1.0 + max(mm, 0.0));",
-    "  float len = clamp(120.0 + 90.0 * size, 100.0, 650.0);",
-    "  float width = clamp(0.8 + 0.7 * size, 0.8, 4.5);",
+    "  float len = rainLength(mm);",
+    "  float width = rainWidth(mm);",
     "  vec4 base = czm_computePosition();",
     "  vec3 world = position3DHigh + position3DLow;",
     "  vec3 up = normalize(vec3(world.x, world.y, world.z / (1.0 - 6.69437999014e-3)));",
@@ -243,7 +261,7 @@
     "  vec4 p = tail > 0.5 ? t : h;",
     "  p.xy += vec2(-along.y, along.x) * side * 0.5 * width / half_view * p.w;",
     "  gl_Position = p;",
-    "  v_alpha = (0.25 + 0.6 * smoothstep(0.3, 20.0, mm)) * (tail > 0.5 ? 0.1 : 1.0);",
+    "  v_alpha = rainAlpha(mm, tail);",
     "}"
   ].join("\n");
 
@@ -555,7 +573,8 @@
       dropMaterial: dropMaterial,
       cloudMaterial: cloudMaterial,
       drops_count: drops,
-      cells_count: cells.length
+      cells_count: cells.length,
+      scale: scale
     };
   }
 
@@ -868,6 +887,7 @@
     "in vec3 position3DLow;",
     "in float batchId;",
     "in vec4 dropInfo;", // corner, phase, falls per second, rank (mm)
+    RAIN_LOOK_GLSL,
     "out float v_alpha;",
     "void main() {",
     "  float mm = RAIN3D_BLEND;", // the rain of the cell under the camera, now
@@ -878,9 +898,8 @@
     "  }",
     "  float tail = floor(dropInfo.x / 2.0);",
     "  float side = mod(dropInfo.x, 2.0) * 2.0 - 1.0;",
-    "  float size = log2(1.0 + max(mm, 0.0));",
-    "  float len = clamp(2.0 + 4.0 * size, 2.0, 25.0);",
-    "  float width = clamp(0.8 + 0.45 * size, 0.8, 3.0);",
+    "  float len = rainLength(mm) / RAIN3D_LENGTH_DIVISOR;",
+    "  float width = rainWidth(mm);",
     "  vec4 base = czm_computePosition();",
     "  vec3 world = position3DHigh + position3DLow;",
     "  vec3 up = normalize(vec3(world.x, world.y, world.z / (1.0 - 6.69437999014e-3)));",
@@ -899,7 +918,7 @@
     "  vec4 p = tail > 0.5 ? t : h;",
     "  p.xy += vec2(-along.y, along.x) * side * 0.5 * width / half_view * p.w;",
     "  gl_Position = p;",
-    "  v_alpha = (0.15 + 0.6 * smoothstep(0.3, 20.0, mm)) * (tail > 0.5 ? 0.15 : 1.0);",
+    "  v_alpha = rainAlpha(mm, tail);",
     "}"
   ].join("\n");
 
@@ -954,7 +973,9 @@
   // NEAR_MAX_DROPS drops around (lon, lat), denser near the camera (as many per metre of distance
   // as far away: what the eye sees of a uniform rain), each on the terrain under it, ranked so that
   // NEAR_FULL_MM of rain shows them all; the same draws every time.
-  function buildNear(Cesium, lon, lat, ground) {
+  // thin: the share of the drops the rain from the air shows (its `scale`, 1 unless a stormy window
+  // holds more than MAX_DROPS): the near rain shows the same share.
+  function buildNear(Cesium, lon, lat, ground, thin) {
     var n = NEAR_MAX_DROPS;
     var positions = new Float64Array(n * 12);
     var info = new Float32Array(n * 16);
@@ -969,7 +990,7 @@
       var h = terrainAt(east, north);
       var phase = random(k * 7.13 + 2.9);
       var speed = (7 + 2 * random(k * 2.37 + 4.1)) / NEAR_FALL_M; // falls per second: 7-9 m/s
-      var rank = (k + 0.5) / n * NEAR_FULL_MM;
+      var rank = (k + 0.5) / n * NEAR_FULL_MM / thin;
       for (var corner = 0; corner < 4; corner++) {
         toEcef(x, y, h, positions, k * 12 + corner * 3);
         info.set([corner, phase, speed, rank], k * 16 + corner * 4);
@@ -980,13 +1001,15 @@
       fabric: { uniforms: { time: 0.0, blend: 0.0 }, source: DROP_MATERIAL },
       translucent: true
     });
-    var vs = sharedUniforms(material, NEAR_VS.replace(/RAIN3D_FALL/g, NEAR_FALL_M.toFixed(1)));
+    var vs = sharedUniforms(material, NEAR_VS.replace(/RAIN3D_FALL/g, NEAR_FALL_M.toFixed(1))
+      .replace(/RAIN3D_LENGTH_DIVISOR/g, NEAR_LENGTH_DIVISOR.toFixed(1)));
     return {
       drops: primitive(Cesium, { position: attribute(positions, 3, true), dropInfo: attribute(info, 4) },
         indices, positions, 4 /* TRIANGLES */, material, vs, DROP_FS),
       material: material,
       lon: lon,
-      lat: lat
+      lat: lat,
+      thin: thin
     };
   }
 
@@ -1027,7 +1050,7 @@
     return now - lastCamera.since >= 400;
   }
 
-  function updateNear(Cesium, answer, win) {
+  function updateNear(Cesium, answer, win, thin) {
     var carto = scene.camera.positionCartographic;
     var lon = carto.longitude * 180 / Math.PI, lat = carto.latitude * 180 / Math.PI;
     var ground = heightAt(lon, lat);
@@ -1043,9 +1066,11 @@
     // Built again only once the camera has stopped (still for a moment): not during a flight, when
     // each rebuild would stop the picture for nothing.
     var still = cameraStill(lon, lat, carto.height);
-    if (moved > NEAR_MOVE_M && still && Date.now() - nearBuiltAt > 1000) {
+    // Built again too when the rain from the air was thinned differently (a new window).
+    var rethin = near && Math.abs(near.thin - thin) > 0.01;
+    if ((moved > NEAR_MOVE_M && still || rethin) && Date.now() - nearBuiltAt > 1000) {
       removeNear();
-      near = buildNear(Cesium, lon, lat, ground);
+      near = buildNear(Cesium, lon, lat, ground, thin);
       near.scene = scene;
       scene.primitives.add(near.drops);
       nearBuiltAt = Date.now();
@@ -1799,7 +1824,7 @@
       built.dropMaterial.uniforms.time = REDUCED ? 0.37 : built.dropMaterial.uniforms.time;
       repaint();
     }
-    updateNear(Cesium, answer, win);
+    updateNear(Cesium, answer, win, built && built.scale > 0 ? built.scale : 1);
     note(describe(pair, answer));
     showGround(pair.blend < 0.5 ? pair.a.ms : pair.b.ms);
     showRiver(pair.blend < 0.5 ? pair.a.ms : pair.b.ms);
@@ -2154,7 +2179,7 @@
       return {
         enabled: enabled, note: lastNote, drops: built ? built.drops_count : 0,
         cells: built ? built.cells_count : 0, hours: shown,
-        near: near ? { shown: !!near.drops.show, mm: near.material.uniforms.blend } : null,
+        near: near ? { shown: !!near.drops.show, mm: near.material.uniforms.blend, thin: near.thin } : null,
         bridges: { on: bridgesOn, note: bridgesNote, drawn: bridgesBuilt ? bridgesBuilt.count : 0 }
       };
     }
