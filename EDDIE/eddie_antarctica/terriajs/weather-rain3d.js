@@ -214,21 +214,33 @@
     "float rainLength(float mm) { return clamp(120.0 + 90.0 * rainSize(mm), 100.0, 650.0); }",
     "float rainWidth(float mm) { return clamp(0.8 + 0.7 * rainSize(mm), 0.8, 4.5); }",
     "float rainAlpha(float mm, float tail) { return (0.25 + 0.6 * smoothstep(0.3, 20.0, mm)) * (tail > 0.5 ? 0.1 : 1.0); }",
-    // Fall speed (m/s) of the rain's median drop: Marshall-Palmer median diameter 0.89 R^0.21 mm,
-    // Atlas et al. (1973) terminal speed 9.65 - 10.3 exp(-0.6 D): ~3.6 m/s at 1 mm/h, ~6.6 at 50.
-    "float rainFallSpeed(float mm) {",
-    "  float d = 0.895 * pow(max(mm, 0.1), 0.21);",
-    "  return max(9.65 - 10.3 * exp(-0.6 * d), 1.0);",
+    // Lagloire, 2026-12-12 (asked on the twin: the drops should not all lean by exactly the same
+    // angle, but as in reality): every drop has its own size, drawn from the rain's real drop sizes,
+    // so its own fall speed and its own lean in the same wind - small drops fall slowly and lean
+    // more, big ones fall fast and stand straighter. Sizes: the Marshall-Palmer distribution of the
+    // hour's rain, N(D) ~ exp(-L D) with L = 4.1 R^-0.21 per mm, weighted by the drop's cross-section
+    // (what catches the light, so what the eye sees): D ~ Gamma(3, L), mean 0.73 R^0.21 mm, kept in
+    // 0.3-6 mm (bigger drops break up). Fall speed: Atlas et al. (1973), 9.65 - 10.3 exp(-0.6 D) m/s.
+    // Small drops are fainter too (they catch less light).
+    "float rainFallSpeedOf(float d) { return max(9.65 - 10.3 * exp(-0.6 * d), 0.5); }",
+    "float rainDropSize(float mm, float seed) {",
+    "  float rate = 4.1 * pow(max(mm, 0.1), -0.21);",
+    "  float sum = 0.0;",
+    "  for (int k = 1; k <= 3; k++) {",
+    "    sum -= log(max(fract(sin(seed * 12.9898 + float(k) * 78.233) * 43758.5453), 0.0001));",
+    "  }",
+    "  return clamp(sum / rate, 0.3, 6.0);",
     "}",
-    // Horizontal metres a drop moves per metre of fall: the wind (east, north m/s, with gusts)
-    // over the fall speed, at most tan(70 degrees).
-    "vec3 rainDrift(vec3 up, float mm) {",
+    "float rainDropShade(float d) { return 0.35 + 0.65 * smoothstep(0.3, 1.5, d); }",
+    // Horizontal metres a drop of size d (mm) moves per metre of fall: the wind (east, north m/s,
+    // with gusts) over its fall speed, at most tan(70 degrees).
+    "vec3 rainDrift(vec3 up, float d) {",
     "  vec3 east = normalize(cross(vec3(0.0, 0.0, 1.0), up));",
     "  vec3 north = cross(up, east);",
     "  float gust = 1.0 + 0.25 * sin(RAIN3D_TIME * 0.9) * sin(RAIN3D_TIME * 0.31 + 1.3);",
-    "  vec3 d = (RAIN3D_WIND_E * east + RAIN3D_WIND_N * north) * gust / rainFallSpeed(mm);",
-    "  float l = length(d);",
-    "  return l > 2.75 ? d * (2.75 / l) : d;",
+    "  vec3 w = (RAIN3D_WIND_E * east + RAIN3D_WIND_N * north) * gust / rainFallSpeedOf(d);",
+    "  float l = length(w);",
+    "  return l > 2.75 ? w * (2.75 / l) : w;",
     "}"
   ].join("\n");
 
@@ -273,7 +285,8 @@
     "  vec3 up = normalize(vec3(world.x, world.y, world.z / (1.0 - 6.69437999014e-3)));",
     "  float fall = RAIN3D_FALL;",
     "  float head = fall * (1.0 - fract(RAIN3D_TIME * dropInfo.z + dropInfo.y));",
-    "  vec3 path = normalize(up - rainDrift(up, mm));", // up the drop's path, against the wind
+    "  float size = rainDropSize(mm, dropInfo.y);", // this drop's diameter (mm)
+    "  vec3 path = normalize(up - rainDrift(up, size));", // up the drop's path, against the wind
     "  float rise = max(dot(path, up), 0.2);",
     "  vec4 h = czm_modelViewProjectionRelativeToEye * vec4(base.xyz + up * head, 1.0);",
     "  vec4 t = czm_modelViewProjectionRelativeToEye * vec4(base.xyz + up * head + path * min(len, (fall - head) / rise), 1.0);",
@@ -288,7 +301,7 @@
     "  vec4 p = tail > 0.5 ? t : h;",
     "  p.xy += vec2(-along.y, along.x) * side * 0.5 * width / half_view * p.w;",
     "  gl_Position = p;",
-    "  v_alpha = rainAlpha(mm, tail);",
+    "  v_alpha = rainAlpha(mm, tail) * rainDropShade(size);",
     "}"
   ].join("\n");
 
@@ -936,7 +949,8 @@
     "  vec3 up = normalize(vec3(world.x, world.y, world.z / (1.0 - 6.69437999014e-3)));",
     "  float fall = RAIN3D_FALL;",
     "  float head = fall * (1.0 - fract(RAIN3D_TIME * dropInfo.z + dropInfo.y));",
-    "  vec3 drift = rainDrift(up, mm);", // the drop comes from upwind and lands on its spot
+    "  float size = rainDropSize(mm, dropInfo.y);", // this drop's diameter (mm)
+    "  vec3 drift = rainDrift(up, size);", // the drop comes from upwind and lands on its spot
     "  float rise = inversesqrt(1.0 + dot(drift, drift));",
     "  float top = min(head + len * rise, fall);",
     "  vec4 h = czm_modelViewProjectionRelativeToEye * vec4(base.xyz + (up - drift) * head, 1.0);",
@@ -952,7 +966,7 @@
     "  vec4 p = tail > 0.5 ? t : h;",
     "  p.xy += vec2(-along.y, along.x) * side * 0.5 * width / half_view * p.w;",
     "  gl_Position = p;",
-    "  v_alpha = rainAlpha(mm, tail);",
+    "  v_alpha = rainAlpha(mm, tail) * rainDropShade(size);",
     "}"
   ].join("\n");
 
